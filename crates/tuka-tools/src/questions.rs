@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 use tuka_runtime::{
-    Access, Error, Outcome, Registry, Result, Tool, ToolContext, ToolResult, async_trait,
+    Access, DispatchClass, Error, Outcome, Registry, Result, Tool, ToolContext, ToolResult,
+    async_trait,
     message::{Call, Output},
 };
 
@@ -97,10 +98,10 @@ pub struct AskUser {
 }
 impl AskUser {
     pub fn register(self, registry: &mut Registry) -> Result<()> {
-        registry.register(
+        registry.register_with_dispatch(
             crate::declaration("ask_user")?,
             Access::Interactive,
-            false,
+            DispatchClass::InteractiveFirst,
             Arc::new(self),
         )
     }

@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 // Verbatim provider suffix from daemon/adkcontextcompact/compaction.go.
 const CONTINUATION_PROMPT: &str = "Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.";
-pub const NAME: &str = "tuka_coding_subagent";
+pub use tuka_store::task_contract::CODING_AGENT as NAME;
 /// Frozen first system part, including the existing identity suffix.
 pub const CODING_PREFIX: &str = include_str!("../assets/coding-prefix.txt");
 

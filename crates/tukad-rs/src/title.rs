@@ -82,26 +82,30 @@ struct Job {
 impl Job {
     async fn run(self, sid: String, event: String, run: RunId) {
         let host = &self.host;
-        let expected = match host.queue.title(&sid) {
+        let expected = match host.runs.queue.title(&sid) {
             Ok(title) => title,
             Err(e) => {
                 log::warn!("tukad: opening title read failed: {e}");
                 return;
             }
         };
-        let cancel = self.lease.as_ref().unwrap_or(&host.shutdown);
+        let cancel = self.lease.as_ref().unwrap_or(&host.runs.shared.shutdown);
         for attempt in 0..2 {
             let result = tokio::select! {biased;
-                _=host.shutdown.cancelled()=>return,
+                _=host.runs.shared.shutdown.cancelled()=>return,
                 _=cancel.cancelled()=>return,
                 r=tokio::time::timeout(Duration::from_secs(60),generate(&self.model,&self.message,self.opencode))=>r.unwrap_or(Err(Error::Timeout))
             };
             match result {
                 Ok(title) => {
-                    match host.queue.generated_title(&sid, &event, &expected, &title) {
+                    match host
+                        .runs
+                        .queue
+                        .generated_title(&sid, &event, &expected, &title)
+                    {
                         Ok(true) => {
                             self.tape.set_title(&run, &title);
-                            host.publish(
+                            host.runs.publish(
                                 "session_title_updated",
                                 json!({"sessionId":sid,"title":title}),
                             );
@@ -187,7 +191,7 @@ impl Hook for Opening {
         {
             // The host owns the task, not the turn. Neither the first model
             // request nor the terminal frame waits for title I/O.
-            let workers = job.host.workers.clone();
+            let workers = job.host.runs.shared.workers.clone();
             workers.spawn(job.run(ctx.scope.session.clone(), e.id.0.clone(), ctx.run.clone()));
         }
     }
@@ -239,9 +243,10 @@ mod tests {
         cfg.file = json!({"thirdPartyResponses":[{"id":"responses-fixture","name":"test",
             "baseUrl":base,"model":"fixture","apiKey":"synthetic-only"}]});
         let host = Host::desktop(Arc::new(store), cfg, &"x".repeat(40)).unwrap();
-        let mut events = host.updates.subscribe();
+        let mut events = host.runs.updates.subscribe();
         for title_first in [true, false] {
             let sid = host
+                .runs
                 .queue
                 .clone()
                 .with_fallback_roots(&host.local.sources.roots)
@@ -283,12 +288,12 @@ mod tests {
                 assert_eq!(notice.value["sessionId"], sid);
                 if title {
                     assert_eq!(notice.value["title"], "并行标题");
-                    assert_eq!(host.queue.lane(&sid).unwrap().running(), title_first);
+                    assert_eq!(host.runs.queue.lane(&sid).unwrap().running(), title_first);
                 } else {
                     assert_eq!(notice.value["status"], "completed");
                 }
             }
-            assert_eq!(host.queue.title(&sid).unwrap(), "并行标题");
+            assert_eq!(host.runs.queue.title(&sid).unwrap(), "并行标题");
         }
         host.shutdown().await.unwrap();
         server.abort();

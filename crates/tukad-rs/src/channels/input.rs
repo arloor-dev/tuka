@@ -242,7 +242,7 @@ impl Host {
             return Err(Error::Denied);
         }
         let shot = self.local.controllers.evidence(raw);
-        let scope = self.queue.scope(sid);
+        let scope = self.runs.queue.scope(sid);
         let local = self.channel_local(sid)?;
         tokio::task::spawn_blocking(move || {
             if let Some(shot) = shot {

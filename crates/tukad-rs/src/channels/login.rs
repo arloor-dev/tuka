@@ -22,7 +22,8 @@ impl Login {
             json!(status == "need_verifycode" && !self.code.is_empty());
         self.code.clear();
         if self.snapshot != old {
-            h.publish("weixin_login_updated", json!({"login":self.snapshot}));
+            h.runs
+                .publish("weixin_login_updated", json!({"login":self.snapshot}));
         }
     }
 }
@@ -55,11 +56,11 @@ impl Host {
         let (qr, url) = self
             .channels
             .wx_client
-            .qr(&self.queue.weixin_tokens()?)
+            .qr(&self.runs.queue.weixin_tokens()?)
             .await
             .map_err(|_| Error::Storage)?;
         let snapshot = json!({"sessionId":Uuid::new_v4().to_string(),"status":"wait","qrcodeUrl":url,"refreshCount":1,"message":"请使用手机微信扫描二维码"});
-        let stop = self.shutdown.child_token();
+        let stop = self.runs.shared.shutdown.child_token();
         let wake = Arc::new(tokio::sync::Notify::new());
         let login = Login {
             snapshot: snapshot.clone(),
@@ -71,9 +72,10 @@ impl Host {
         if let Some(old) = current.replace(login) {
             old.stop.cancel()
         }
-        self.publish("weixin_login_updated", json!({"login":snapshot}));
+        self.runs
+            .publish("weixin_login_updated", json!({"login":snapshot}));
         let host = self.clone();
-        self.workers.spawn(async move {
+        self.runs.shared.workers.spawn(async move {
             let outcome = tokio::select! {
                 biased;
                 _=stop.cancelled()=>return,
@@ -99,6 +101,7 @@ impl Host {
         let _serial = self.channels.wx_serial.lock().await;
         if let Some(old) = expect
             && !self
+                .runs
                 .queue
                 .weixin()?
                 .is_some_and(|a| a.id == old.id && a.token == old.token && a.peer == old.peer)
@@ -109,7 +112,7 @@ impl Host {
         if let Some(old) = current.take() {
             old.stop.cancel()
         }
-        let removed = self.queue.unbind_weixin()?;
+        let removed = self.runs.queue.unbind_weixin()?;
         self.reload_weixin()?;
         Ok(removed)
     }
@@ -156,7 +159,7 @@ impl Host {
             let status = field(&v, "status");
             let mut refresh = None;
             if matches!(status, "expired" | "verify_code_blocked") && count < 3 {
-                let tokens = self.queue.weixin_tokens().map_err(|_| REFRESH)?;
+                let tokens = self.runs.queue.weixin_tokens().map_err(|_| REFRESH)?;
                 let (key, url) = self
                     .channels
                     .wx_client
@@ -243,7 +246,8 @@ impl Host {
                             "" => BASE,
                             x => x,
                         };
-                        self.queue
+                        self.runs
+                            .queue
                             .bind_weixin(&bot, &peer, token, root, CDN)
                             .map_err(|_| "保存微信登录凭据失败")?;
                         self.reload_weixin().map_err(|_| "启动微信连接失败")?;

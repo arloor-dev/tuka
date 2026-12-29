@@ -238,9 +238,9 @@ async fn capabilities(State(h): App, Extension(c): Extension<Caller>) -> Json<Va
     let product = h.profiles().settings.is_some();
     let desktop = c.manager && h.local.managed && product;
     Json(
-        json!({"app":APP,"instanceId":h.instance,"bootId":h.boot,"platform":platform,"mode":if h.local.managed{"desktop"}else{"headless"},"version":"0.2.0",
+        json!({"app":APP,"instanceId":h.instance,"bootId":h.runs.shared.boot,"platform":platform,"mode":if h.local.managed{"desktop"}else{"headless"},"version":"0.2.0",
         "permissions":{"useTerminal":c.manager&&h.terminals.enabled(),"editSettings":c.manager&&h.profiles().settings.is_some(),"manageMcp":c.local&&c.mcp&&h.profiles().settings.is_some(),"browseDirectories":c.manager&&(product||h.local.managed),"manageRemoteAccess":desktop,"manageOAuth":desktop,"manageWeixin":desktop,"restartEngine":c.manager&&h.restart_enabled()},
-        "features":{"sessionRunsV1":h.queue.shared_runs(),"asyncTasksV1":h.local.permissions.delegate || h.local.permissions.command || h.local.permissions.control,"subagentTaskEventsV1":h.local.permissions.delegate || h.local.permissions.control,
+        "features":{"sessionRunsV1":h.runs.queue.shared_runs(),"asyncTasksV1":h.local.permissions.delegate || h.local.permissions.command || h.local.permissions.control,"subagentTaskEventsV1":h.local.permissions.delegate || h.local.permissions.control,
         "manualCompaction":true,"artifactRestore":c.local&&h.local.managed && h.local.exports.is_some(),"recoveryV1":true,"reviewToolReceipts":h.local.managed,"askUser":h.local.permissions.interactive,"steer":true,"steerAttachmentsV1":true,
         "remoteTerminal":h.terminals.enabled(),"remoteTerminalV2":true,"mediaThumbnails":true,"imageThumbnailsV2":true,"mediaTickets":true,"instanceManagementV1":true,"directoryBrowser":product||h.local.managed,"sideChatsV1":true,"mcpTools":c.mcp,"projects":product||h.local.managed,"workspaceFiles":true,"git":h.local.git.is_some(),
         "computerAgent":h.local.controllers.supports(tuka_tools::control::Device::Computer),"browserAgent":h.local.controllers.supports(tuka_tools::control::Device::Browser),"memories":h.local.notebook.is_none()||h.live_local().permissions.memory,"memoryWrite":h.live_local().permissions.memory,"schedules":true,"weixin":h.local.managed,"feishu":true}}),
@@ -383,7 +383,8 @@ impl Host {
     fn state(&self, lane: &Lane, caller: &Caller) -> Result<Value> {
         let active = lane.active.as_ref();
         let can_steer = if let Some(f) = active {
-            self.slot(&lane.session)?
+            self.runs
+                .slot(&lane.session)?
                 .current()?
                 .is_some_and(|p| p.steering.active(&f.run))
         } else {
@@ -391,14 +392,14 @@ impl Host {
         };
         let mut state = lane.snapshot(
             &caller.run_queue(self)?,
-            &self.boot,
+            &self.runs.shared.boot,
             &self.instance,
             can_steer,
         );
         if let Some(error) = state.get_mut("lastRunError") {
             describe_error(error, lane.gate == "needs_review");
         }
-        if let Some(fork) = self.queue.inherited(&lane.session)? {
+        if let Some(fork) = self.runs.queue.inherited(&lane.session)? {
             state["parentSessionId"] = json!(fork.parent_session_id);
         }
         for item in state["queue"].as_array_mut().into_iter().flatten() {
@@ -415,7 +416,7 @@ impl Host {
         Ok(state)
     }
     fn lookup_lane(&self, sid: &str) -> Reply<Lane> {
-        self.queue.lane(sid).map_err(|e| {
+        self.runs.queue.lane(sid).map_err(|e| {
             if e == Error::Input {
                 Failure::missing()
             } else {

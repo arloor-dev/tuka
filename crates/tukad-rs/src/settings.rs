@@ -781,7 +781,7 @@ impl Host {
             if let Some(old) = &current.settings {
                 old.catalogs.retire(&settings.catalogs);
             }
-            if settings.terminal_enabled() && !self.shutdown.is_cancelled() {
+            if settings.terminal_enabled() && !self.runs.shared.shutdown.is_cancelled() {
                 self.terminals.enable()
             } else {
                 self.terminals.disable()
@@ -791,7 +791,7 @@ impl Host {
         *current = Arc::new(profiles);
         self.config_generation.fetch_add(1, Ordering::Release);
         if changed {
-            self.publish(
+            self.runs.publish(
                 "default_model_updated",
                 json!({"defaultModel":current.default}),
             );
@@ -824,7 +824,7 @@ impl Host {
         }
         self.store.save_settings(&updates)?;
         self.publish_profiles(next);
-        self.publish("chat_model_updated", notice);
+        self.runs.publish("chat_model_updated", notice);
         Ok(response)
     }
 }

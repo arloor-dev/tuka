@@ -37,10 +37,7 @@ pub(super) fn project_results(message: &mut Message) -> Result<()> {
         let Content::Result(out) = &mut block.content else {
             continue;
         };
-        if !matches!(
-            out.name.as_str(),
-            "browser_agent" | "computer_agent" | "coding_agent"
-        ) {
+        if crate::task_contract::child_name(&out.name).is_none() {
             continue;
         }
         let mut result: Value = serde_json::from_str(&out.body).map_err(|_| Error::Protocol)?;
@@ -250,7 +247,7 @@ fn ordered(message: &Message, binding: &Binding<'_>, items: Vec<Value>) -> Resul
                     return Err(Error::Conflict);
                 };
                 if f["name"] != call.name
-                    || tuka_runtime::gemini_args(f)
+                    || tuka_runtime::message::args_or_empty(f.get("args"))
                         != serde_json::from_str::<Value>(&call.arguments)
                             .map_err(|_| Error::Protocol)?
                 {

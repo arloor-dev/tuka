@@ -310,6 +310,132 @@ mod tests {
     }
 
     #[test]
+    fn second_request_repairs_receipts_without_transferring_private_parts() {
+        use tuka_runtime::message::{Output, replay_with_policy};
+        let make = |profile, connection: &str| {
+            Provider::new(
+                Config::new(profile, "http://127.0.0.1:1", connection, "model"),
+                Arc::new(Token(String::new())),
+            )
+            .unwrap()
+        };
+        for profile in [
+            Profile::Developer,
+            Profile::Vertex,
+            Profile::Oauth,
+            Profile::Responses,
+        ] {
+            let p = make(profile, "first");
+            let other = make(profile, "second");
+            assert_ne!(p.route().provider, other.route().provider);
+            let mut decoder = Decoder::new(profile);
+            let raw_args = r#"{ "n": 9007199254740993 }"#;
+            let generated = if profile.gemini() {
+                json!({"candidates":[{"content":{"parts":[{"text":"before"},
+                    {"functionCall":{"id":"a","name":"lookup","args":{"n":9007199254740993_u64}},"thoughtSignature":"Zmlyc3Q="},
+                    {"text":"after"}]},"finishReason":"STOP"}]})
+            } else {
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"encrypted-only-on-first"},
+                    {"type":"function_call","id":"fc_1","call_id":"a","name":"lookup","arguments":raw_args}
+                ]}})
+            };
+            decoder.event(generated, &mut |_| Ok(())).unwrap();
+            let assistant = Message {
+                role: Role::Assistant,
+                blocks: decoder.finish(&p.route().provider).unwrap().blocks,
+            };
+            let output = |id: &str| {
+                Content::Result(Output {
+                    id: id.into(),
+                    name: "lookup".into(),
+                    body: r#"{"ok":true}"#.into(),
+                    aborted: false,
+                    media: vec![],
+                })
+                .into()
+            };
+            let durable = vec![
+                tuka_runtime::user_message("go"),
+                assistant,
+                Message {
+                    role: Role::Tool,
+                    blocks: vec![output("a")],
+                },
+                Message {
+                    role: Role::Tool,
+                    blocks: vec![output("orphan")],
+                },
+            ];
+            let bytes = serde_json::to_vec(&durable).unwrap();
+            for (same, current) in [(true, &p), (false, &other)] {
+                let route = current.route();
+                let history =
+                    replay_with_policy(&durable, &route.provider, route.replay_policy()).unwrap();
+                let prefix = Prefix {
+                    instruction: vec!["fixed".into()],
+                    ..Default::default()
+                };
+                let req = Request {
+                    route,
+                    prefix: &prefix,
+                    cache_key: "stable",
+                    history,
+                    tail: Default::default(),
+                    purpose: Purpose::Generate,
+                    max_output_tokens: None,
+                };
+                let body = current.encode(&req).unwrap();
+                if profile.gemini() {
+                    let parts = &body["contents"][1]["parts"];
+                    assert_eq!(parts[0]["text"], "before");
+                    assert_eq!(parts[1]["functionCall"]["args"]["n"], 9007199254740993_u64);
+                    assert_eq!(
+                        parts[1]["thoughtSignature"].as_str(),
+                        same.then_some("Zmlyc3Q=")
+                    );
+                    assert_eq!(parts[2]["text"], "after");
+                    assert_eq!(
+                        body["contents"][2]["parts"][0]["functionResponse"]["id"],
+                        "a"
+                    );
+                    assert!(
+                        body["contents"][3]["parts"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("[tool_result]")
+                    );
+                    assert_eq!(body.to_string().matches("\"functionCall\":").count(), 1);
+                } else {
+                    assert_eq!(body.to_string().contains("encrypted-only-on-first"), same);
+                    let input = body["input"].as_array().unwrap();
+                    let pairs = input
+                        .iter()
+                        .filter(|v| v["call_id"].is_string())
+                        .collect::<Vec<_>>();
+                    assert_eq!(pairs.len(), 4);
+                    for (pair, id) in pairs.chunks(2).zip(["a", "orphan"]) {
+                        assert_eq!(pair[0]["type"], "function_call");
+                        assert_eq!(pair[1]["type"], "function_call_output");
+                        assert_eq!(pair[0]["call_id"], id);
+                        assert_eq!(pair[1]["call_id"], id);
+                    }
+                    assert_eq!(pairs[0]["arguments"], raw_args);
+                    assert!(body.get("instructions").is_none());
+                    if profile == Profile::Oauth {
+                        assert_eq!(input[0]["role"], "developer");
+                        assert_eq!(body["prompt_cache_key"], "stable");
+                        assert_eq!(
+                            current.headers("fixture", Some("stable")).unwrap()["session_id"],
+                            "stable"
+                        );
+                    }
+                }
+                assert_eq!(bytes, serde_json::to_vec(&durable).unwrap());
+            }
+        }
+    }
+    #[test]
     fn only_finished_chat_calls_are_executable() {
         let mut d = Decoder::new(Profile::Chat);
         let start = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"id","function":{"name":"fixture","arguments":"{\"n\":"}}]}}]});

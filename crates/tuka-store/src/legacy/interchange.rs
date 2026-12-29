@@ -215,22 +215,17 @@ impl Writer<'_> {
         }
         if let Change::Model { context, .. } = &e.change {
             for (i, note) in context.iter().enumerate() {
-                if note.source != "tuka_async_delivery" {
-                    return Err(Error::Unsupported);
-                }
+                let meta =
+                    crate::task_contract::DeliveryRef::read(note).ok_or(Error::Unsupported)?;
                 let mut row = self.event(e, at);
                 row[0] = Field::Text(format!("async-{}-{i}", e.id.0));
                 row[4] = Field::Text(format!("metadata-async-{}", e.run.0));
                 let mut body = encode_content(&note.message)?;
-                body["parts"][0]["partMetadata"] = json!({"tuka_async_delivery":self.async_owner});
+                body["parts"][0]["partMetadata"] =
+                    json!({(crate::task_contract::DELIVERY_SOURCE):self.async_owner});
                 row[15] = Field::Text(body.to_string());
                 if !inherited {
-                    let mut meta = note.metadata.clone();
-                    if let Some(obj) = meta.as_object_mut() {
-                        obj.remove("owner");
-                        obj.remove("terminal");
-                    }
-                    row[17] = Field::Text(meta.to_string());
+                    row[17] = Field::Text(meta.public_metadata().to_string());
                 }
                 self.rows.push(row);
                 at = self.next(e)?;
@@ -260,10 +255,12 @@ impl Writer<'_> {
                 for note in context {
                     if !inherited
                         && *finish != Finish::Interrupted
-                        && let Some(ack) = note.metadata.get("tuka_async_delivery")
-                        && ack.as_array().is_some_and(|ids| !ids.is_empty())
+                        && let Some(meta) = crate::task_contract::DeliveryRef::read(note)
+                        && !meta.notices().is_empty()
                     {
-                        row[17] = Field::Text(json!({"tuka_async_ack":ack}).to_string());
+                        row[17] = Field::Text(
+                            json!({(crate::task_contract::ACK_SOURCE):meta.notices()}).to_string(),
+                        );
                     }
                 }
                 row[18] = Field::Text(usage(u).to_string());

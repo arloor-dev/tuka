@@ -36,6 +36,15 @@ impl Model for Local {
         &self.route
     }
     async fn generate(&self, r: &Request<'_>, _: &mut Stream<'_>) -> Result<Generation> {
+        // Scheduling metadata must never alter the model-visible tool list.
+        assert_eq!(
+            r.prefix.declarations_hash()?,
+            if r.prefix.tools[0].name == "Read" {
+                "6f3ba4750bdbb0cb751b48843a40c382346de7c62fff38f592d3570675e65801"
+            } else {
+                "406f4f277fdc0fed88e1f9143df5fc66bec8e37c1bb3b7c8ace0a7efe27d6be6"
+            }
+        );
         if r.prefix.tools[0].name == "Read" {
             assert_ne!(r.cache_key, self.parent.cache_key("test")?);
             assert_eq!(r.prefix.tools.len(), 6);

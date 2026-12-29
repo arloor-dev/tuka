@@ -65,7 +65,7 @@ impl Link {
         let next = json!({"state":state,"error":error});
         if self.state != next {
             self.state = next;
-            h.publish("feishu_status", self.state.clone());
+            h.runs.publish("feishu_status", self.state.clone());
         }
     }
 }
@@ -106,11 +106,11 @@ impl Host {
         }
         let client = Client::new(cfg).map_err(|_| Error::Config)?;
         link.current = Some(client.clone());
-        link.token = self.shutdown.child_token();
+        link.token = self.runs.shared.shutdown.child_token();
         link.set(self, "connecting", "");
         let stop = link.token.clone();
         let host = self.clone();
-        self.workers.spawn(async move{
+        self.runs.shared.workers.spawn(async move{
             let mut cfg=Reconnect::default();
             let mut failures=0;
             loop{
@@ -192,7 +192,7 @@ impl Host {
         }
     }
     fn owner_host(self: &Arc<Self>, user: &str) -> Result<Arc<Self>> {
-        if user == self.queue.owner() {
+        if user == self.runs.queue.owner() {
             return Ok(self.clone());
         }
         if !user.starts_with("feishu:") {
@@ -207,9 +207,7 @@ impl Host {
         queue.recover()?;
         let h = Arc::new(Self {
             services: self.services.clone(),
-            queue,
-            slots: Mutex::default(),
-            updates: broadcast::channel(256).0,
+            runs: RunCoordinator::new(queue, self.runs.shared.clone()),
         });
         actors.insert(user.to_owned(), Arc::downgrade(&h));
         Ok(h)
@@ -222,7 +220,7 @@ impl Host {
             return Err(Error::Denied);
         }
         if r.chat_type == "p2p" {
-            let user = match self.queue.feishu_user(&r.peer)? {
+            let user = match self.runs.queue.feishu_user(&r.peer)? {
                 Some(user) => user,
                 None if c.unbound_dm => format!("feishu:private:{}", r.peer),
                 None => return Err(Error::Denied),
@@ -240,7 +238,7 @@ impl Host {
         Ok((format!("feishu:{key}"), key))
     }
     pub(in crate::channels) fn feishu_client(&self, r: &Route) -> Result<Client> {
-        if self.feishu_scope(r)?.0 != self.queue.owner() {
+        if self.feishu_scope(r)?.0 != self.runs.queue.owner() {
             return Err(Error::Denied);
         }
         let link = self.channels.fs.lock().map_err(|_| Error::Storage)?;
@@ -260,21 +258,22 @@ impl Host {
         }
         Ok(match cmd {
             "/bind" => {
-                let code = self.queue.feishu_pair(&r.peer)?;
-                self.publish("feishu_bind_request", json!({"openId":r.peer,"code":code}));
+                let code = self.runs.queue.feishu_pair(&r.peer)?;
+                self.runs
+                    .publish("feishu_bind_request", json!({"openId":r.peer,"code":code}));
                 format!(
                     "配对码：`{code}`（10 分钟内有效，仅可使用一次）\n\n请打开本机 Tuka 桌面端 →「设置 → 飞书」，输入该配对码确认绑定。\n绑定后，飞书私聊与桌面端共享会话列表、模型设置、本地技能与长期记忆。"
                 )
             }
             "/unbind" => {
-                if self.queue.feishu_unbind(Some(&r.peer))? {
+                if self.runs.queue.feishu_unbind(Some(&r.peer))? {
                     "已解除绑定。之后飞书私聊的对话将独立保存，且只使用内置技能。".into()
                 } else {
                     "当前没有绑定的网页账号。".into()
                 }
             }
             _ => {
-                if self.queue.feishu_user(&r.peer)?.is_some() {
+                if self.runs.queue.feishu_user(&r.peer)?.is_some() {
                     "已绑定网页账号：当前网页账号\n发送 /unbind 可解除绑定。".into()
                 } else {
                     "当前未绑定网页账号。私聊发送 /bind 开始绑定。".into()
@@ -299,7 +298,7 @@ impl Host {
         let args = words.collect::<Vec<_>>();
         let verb = verb.as_str();
         if args.is_empty() && matches!(verb, "/bind" | "/unbind" | "/whoami" | "/help") {
-            if !self.queue.take_channel_command(&r)? {
+            if !self.runs.queue.take_channel_command(&r)? {
                 return Ok(());
             }
             let notice = if verb == "/help" {
@@ -315,7 +314,7 @@ impl Host {
         let (user, key) = match self.feishu_scope(&r) {
             Ok(s) => s,
             Err(Error::Denied) => {
-                if r.chat_type == "p2p" && self.queue.take_channel_command(&r)? {
+                if r.chat_type == "p2p" && self.runs.queue.take_channel_command(&r)? {
                     client.notice(&r.source_id,"本机 Tuka 尚未绑定你的飞书账号。请发送 /bind 获取 6 位配对码，并在 Tuka 桌面端「设置 → 飞书」中输入确认后即可开始对话。").await.map_err(|_|Error::Transport)?;
                 }
                 return Ok(());
@@ -323,7 +322,7 @@ impl Host {
             Err(e) => return Err(e),
         };
         let h = self.owner_host(&user)?;
-        if h.queue.channel_seen(&r)? {
+        if h.runs.queue.channel_seen(&r)? {
             return Ok(());
         }
         let sid = h.channel_current(&r, &key)?;
@@ -332,7 +331,7 @@ impl Host {
             "/menu" | "/sessions" | "/plan" | "/use" | "/model" | "/memory" | "/resume" | "/queue"
         ) || matches!(verb, "/new" | "/stop") && args.is_empty()
         {
-            if !h.queue.take_channel_command(&r)? {
+            if !h.runs.queue.take_channel_command(&r)? {
                 return Ok(());
             }
             h.feishu_command(client, &r, &key, &sid, verb, &args)
@@ -350,7 +349,7 @@ impl Host {
                 None
             };
             if let Some(reason) = reject {
-                h.queue.take_channel_command(&r)?;
+                h.runs.queue.take_channel_command(&r)?;
                 reason.to_owned()
             } else {
                 // Join in message order, not download order. Never enqueue a
@@ -393,7 +392,7 @@ async fn pairing_notifies_desktop_only_for_private_requests() {
     .unwrap();
     let config = settings::Settings::load(root.path(), Some(work.path().into()), None).unwrap();
     let host = Host::desktop(Arc::new(store), config, &"x".repeat(40)).unwrap();
-    let mut events = host.updates.subscribe();
+    let mut events = host.runs.updates.subscribe();
     let mut route = Route {
         platform: Platform::Feishu,
         chat_type: "group".into(),
@@ -414,7 +413,10 @@ async fn pairing_notifies_desktop_only_for_private_requests() {
     assert_eq!(request.value["openId"], route.peer);
     let code = request.value["code"].as_str().unwrap();
     assert!(reply.contains(code));
-    assert_eq!(host.queue.feishu_code(code, false).unwrap()["valid"], true);
+    assert_eq!(
+        host.runs.queue.feishu_code(code, false).unwrap()["valid"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -436,4 +438,112 @@ async fn independent_topics_overlap_but_cards_wait_for_their_message() {
     assert!(poll!(&mut later).is_pending());
     card.await.send(()).unwrap();
     assert!(poll!(&mut later).is_ready());
+}
+
+#[tokio::test]
+async fn same_session_id_is_isolated_between_owners_sharing_capacity() {
+    use futures_util::poll;
+    use tuka_provider::{Config, Profile, Provider, Token};
+    use tuka_store::queue::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("state"), None).unwrap());
+    let local = Local::new(tuka_tools::skills::Sources {
+        roots: vec![dir.path().canonicalize().unwrap()],
+        ..Default::default()
+    });
+    let model = Provider::new(
+        Config::new(
+            Profile::Responses,
+            "http://127.0.0.1:1/v1",
+            "fixture",
+            "mock",
+        ),
+        Arc::new(Token("fixture".into())),
+    )
+    .unwrap();
+    let host = Host::open(
+        store.clone(),
+        local,
+        Arc::new(model),
+        "fixture".into(),
+        &"x".repeat(32),
+    )
+    .unwrap();
+    let owner = "feishu:private:other";
+    let second = host.owner_host(owner).unwrap();
+    let actor = Arc::downgrade(&second);
+    assert!(Arc::ptr_eq(&second, &host.owner_host(owner).unwrap()));
+    assert!(Arc::ptr_eq(&host.runs.shared, &second.runs.shared));
+    let sid = "same";
+    {
+        let a = &host.runs;
+        let b = &second.runs;
+        let mut first_events = a.updates.subscribe();
+        let mut second_events = b.updates.subscribe();
+        let capacity = a.shared.capacity.try_acquire_many(16).unwrap();
+        for runs in [a, b] {
+            store
+                .put(&runs.queue.scope(sid), "fixture", 0, b"{}")
+                .unwrap();
+            runs.queue
+                .submit(
+                    sid,
+                    Command::fresh("submit"),
+                    json!({"message":runs.queue.owner()}),
+                )
+                .unwrap();
+        }
+        let x = a.reserve_waiter(sid).unwrap().unwrap();
+        let y = b.reserve_waiter(sid).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&x, &y));
+        assert!(a.reserve_waiter(sid).unwrap().is_none());
+        assert!(b.reserve_waiter(sid).unwrap().is_none());
+        let _ga = x.scheduled_gate(&a.shared.shutdown).await.unwrap();
+        let _gb = y.scheduled_gate(&b.shared.shutdown).await.unwrap();
+        let first = a.next(sid, &x, None);
+        let other = b.next(sid, &y, None);
+        tokio::pin!(first, other);
+        assert!(poll!(&mut first).is_pending());
+        assert!(poll!(&mut other).is_pending());
+        let mut pause = Command::fresh("pause");
+        pause.expected_revision = a.queue.lane(sid).unwrap().revision;
+        a.queue.act(sid, pause).unwrap();
+        a.changed(&a.queue.lane(sid).unwrap());
+        assert!(matches!(
+            poll!(&mut first),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        assert!(poll!(&mut other).is_pending());
+        assert_eq!(a.queue.lane(sid).unwrap().pending(), 1);
+        assert!(!b.queue.lane(sid).unwrap().running());
+        drop(capacity);
+        let claimed = other.await.unwrap().unwrap();
+        assert_eq!(claimed.flight.input()["message"], owner);
+        let cancel = b.shared.shutdown.child_token();
+        let lane = b.begin(sid, &y, &claimed.flight, &cancel).unwrap();
+        b.started(&lane, &claimed.flight, "fixture".into());
+        x.cancel(&claimed.flight.run.0).unwrap();
+        y.cancel("wrong-run").unwrap();
+        assert!(!cancel.is_cancelled());
+        y.cancel(&claimed.flight.run.0).unwrap();
+        assert!(cancel.is_cancelled());
+        y.unregister().unwrap();
+        let received = |events: &mut tokio::sync::broadcast::Receiver<Arc<Notice>>| {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|n| n.kind == "run_started")
+                .map(|n| n.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(received(&mut first_events).is_empty());
+        let starts = received(&mut second_events);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["runId"], claimed.flight.run.0);
+        assert_eq!(starts[0]["bootId"], host.boot_id());
+    }
+    assert_eq!(host.runs.shared.capacity.available_permits(), 16);
+    drop(second);
+    assert!(actor.upgrade().is_none());
+    host.shutdown().await.unwrap();
+    assert!(host.runs.shared.workers.is_empty());
 }

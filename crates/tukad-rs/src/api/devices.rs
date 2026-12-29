@@ -65,11 +65,13 @@ async fn task(h: Arc<Host>, caller: Caller, device: Device, mut input: Value) ->
         selection.local.browser = None;
     }
     let _permit = h
+        .runs
+        .shared
         .capacity
         .try_acquire()
         .map_err(|_| Failure(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
     let cancel = caller.lease.map_or_else(
-        || h.shutdown.child_token(),
+        || h.runs.shared.shutdown.child_token(),
         |lease| lease.cancel.child_token(),
     );
     let _guard = cancel.clone().drop_guard();

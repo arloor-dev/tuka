@@ -1,3 +1,7 @@
+mod admission;
+mod batch;
+mod generation;
+mod recovery;
 mod summary;
 use crate::contract::{extension, observe};
 use crate::{
@@ -183,66 +187,6 @@ impl BoundModel {
 }
 
 impl Agent {
-    /// Decorate only the owned request projection, after the one-shot hooks.
-    fn collect_context(
-        &self,
-        ctx: &RunContext<'_>,
-        session: &Session,
-        limit: usize,
-    ) -> Result<Vec<crate::ModelContext>> {
-        let mut context = vec![];
-        for hook in &self.hooks {
-            if let Some(note) = extension(|| hook.model_context(ctx, session, limit))?? {
-                note.validate()?;
-                context.push(note);
-            }
-        }
-        Ok(context)
-    }
-    /// Re-apply on projection replacement without consuming a second hook.
-    fn finish_request(&self, request: &mut Request<'_>) -> Result<()> {
-        if std::mem::take(&mut request.tail.continued) {
-            request.tail.messages.pop();
-        }
-        if let Some(note) = &request.tail.search_note {
-            let block = Content::SourceNote(note.clone()).into();
-            if let Some(last) = request
-                .history
-                .last_mut()
-                .filter(|m| m.role == Role::Assistant)
-            {
-                last.blocks
-                    .retain(|b| !matches!(b.content, Content::SourceNote(_)));
-                last.blocks.push(block);
-            } else {
-                let mut at = request.history.len();
-                if request.tail.messages.is_empty()
-                    && request.history.last().is_some_and(|m| m.role == Role::User)
-                {
-                    at -= 1;
-                }
-                request.history.insert(
-                    at,
-                    Message {
-                        role: Role::Assistant,
-                        blocks: vec![block],
-                    },
-                );
-            }
-        }
-        if let Some(prompt) = self.config.continuation_prompt
-            && request.tail.context.is_empty()
-            && request.tail.messages.is_empty()
-            && request
-                .history
-                .last()
-                .is_some_and(|m| m.role == Role::Assistant)
-        {
-            request.tail.text(prompt)?;
-            request.tail.continued = true;
-        }
-        Ok(())
-    }
     pub fn new(mut config: Config, model: Arc<dyn Model>, registry: Registry) -> Result<Self> {
         let route = extension(|| model.route().clone())?;
         if config.name.trim().is_empty()
@@ -410,33 +354,6 @@ impl Agent {
         confirmed
     }
 
-    fn generation_request<'a>(
-        &'a self,
-        ctx: &RunContext<'_>,
-        session: &Session,
-        key: &'a str,
-        history: Vec<Message>,
-        tail: Tail,
-    ) -> Result<Request<'a>> {
-        let mut request = Request {
-            route: self.model.route(),
-            prefix: &self.prefix,
-            cache_key: key,
-            history,
-            tail,
-            purpose: Purpose::Generate,
-            max_output_tokens: self.config.max_output_tokens,
-        };
-        request.tail.context = self.collect_context(ctx, session, 8)?;
-        for hook in &self.hooks {
-            let mut suffix = Tail::default();
-            extension(|| hook.before_model(ctx, &request, &mut suffix))??;
-            request.tail.extend(suffix);
-        }
-        self.finish_request(&mut request)?;
-        Ok(request)
-    }
-
     async fn drive(
         &self,
         session: &mut Session,
@@ -446,178 +363,20 @@ impl Agent {
         model_switch: Option<ModelSwitch>,
         report: &mut Report,
     ) -> Result<Stop> {
-        ctx.run.validate()?;
-        match &submission {
-            Submission::User(_) if session.has_run(ctx.run) != ctx.origin.steered => {
-                return Err(Error::Conflict);
-            }
-            Submission::User(_) if session.unresolved() => return Err(Error::Unresolved),
-            Submission::Answer { cursor, .. }
-                if ctx.run != &cursor.run
-                    || !matches!(session.recovery()?,Recovery::Waiting(p) if &p.cursor==cursor) =>
-            {
-                return Err(Error::Conflict);
-            }
-            Submission::Resume(cursor)
-                if ctx.run != &cursor.run
-                    || !matches!(session.recovery()?,Recovery::Generate(c) if c==cursor) =>
-            {
-                return Err(Error::Conflict);
-            }
-            _ => (),
-        }
-        let key = ctx.scope.cache_key(&self.model.route().model)?;
-        if ctx.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        for hook in &self.hooks {
-            extension(|| hook.before_run(ctx, session))??;
-        }
-        let mut snapshots = Vec::new();
-        if !ctx.origin.steered && matches!(submission, Submission::User(_)) {
-            for hook in &self.hooks {
-                let mut own = Tail::default();
-                let source = extension(|| -> Result<_> {
-                    hook.before_input(ctx, session, &mut own)?;
-                    Ok(hook.snapshot_source())
-                })??;
-                snapshots.extend(
-                    own.messages
-                        .into_iter()
-                        .map(|message| crate::InputSnapshot { source, message }),
-                );
-            }
-        }
-        // Project only the current checkpoint and the proposed input. Neither
-        // an incompatible switch nor a failed CAS may publish an orphan turn.
-        // Reuse the actual request so one-shot hooks are consumed only once.
-        let mut staged = None;
-        if let (Submission::User(message), Some(switch)) = (&submission, model_switch) {
-            let mut history = session.project(self.model.route(), session.entries().len())?;
-            history.extend(snapshots.iter().map(|s| s.message.clone()));
-            history.push(message.clone());
-            let mut request =
-                self.generation_request(ctx, session, &key, history, Tail::default())?;
-            if switch.text_only
-                && request
-                    .messages()
-                    .flat_map(|m| &m.blocks)
-                    .any(|b| matches!(&b.content,Content::Media(m) if m.mime.starts_with("image/")))
-            {
-                return Err(Error::ModelSwitch(None));
-            }
-            session.hydrate(&mut request.history)?;
-            let budget = self.model.budget(&request)?;
-            if let Some(b) = budget
-                && switch.previous_limit.is_none_or(|old| b.limit < old)
-                && b.prompt > b.limit
-            {
-                return Err(Error::ModelSwitch(Some((b.prompt, b.limit))));
-            }
-            if ctx.cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            staged = Some((request, budget));
-        }
-        match submission {
-            Submission::User(message) => self.persist(
-                session,
-                ctx,
-                Change::User {
-                    model: self.model.route().model.clone(),
-                    message,
-                    prefix: self.fingerprint.clone(),
-                    frozen: (session.prefix().is_none() || session.frozen_prefix().is_none())
-                        .then(|| crate::PrefixSnapshot::V1(Box::new(self.prefix.clone()))),
-                    declarations: self.declarations.clone(),
-                    origin: ctx.origin,
-                    snapshots,
-                },
-            )?,
-            Submission::Answer { cursor, receipts } => {
-                let entry = session.resolve(&cursor, ReplyKind::Answer, receipts)?;
-                self.notify(ctx, Signal::Committed(entry));
-            }
-            Submission::Resume(_) => (),
-        }
-        // Re-enter at the last acknowledged barrier. Replaying the trailing
-        // no-tool completions through Engine preserves its continuation limits.
-        let records = session.entries();
-        let user_id = records
-            .iter()
-            .rev()
-            .find(|e| e.is_input())
-            .ok_or(Error::Conflict)?
-            .id
-            .clone();
-        let barrier = records
-            .iter()
-            .rposition(|e| !matches!(e.change, Change::Model { .. }))
-            .ok_or(Error::Conflict)?;
-        for e in records[..=barrier]
-            .iter()
-            .rev()
-            .take_while(|e| &e.run == ctx.run)
-        {
-            match &e.change {
-                Change::Model { usage, .. } => {
-                    report.usage.add(*usage);
-                    report.model_calls += 1;
-                }
-                Change::Summary { usage, .. } => report.usage.add(*usage),
-                Change::Results { outcomes, .. } => report.tool_calls += outcomes.len() as u64,
-                _ => (),
-            }
-        }
-        if matches!(session.recovery()?, Recovery::Waiting(_)) {
+        let key = self.validate_submission(session, ctx, &submission)?;
+        let staged = self.admit(session, ctx, submission, model_switch, &key)?;
+        let Some(recovery::ResumeState {
+            mut engine,
+            mut input,
+            user_id,
+            spent,
+            previous_usage,
+        }) = recovery::restore_driver(session, ctx, self.config.max_calls, report)?
+        else {
             return Ok(Stop::Waiting);
-        }
-        let spent = report.model_calls;
-        let previous_usage = report.usage;
-        if self.config.max_calls != 0 && spent >= self.config.max_calls {
-            return Err(tuka_harness::Error::Budget.into());
-        }
-        let mut engine = Engine::new(
-            ctx.run.clone(),
-            session.revision(),
-            records[barrier].revision,
-            self.config.max_calls.saturating_sub(spent),
-        )?;
-        let mut input = Input::Start;
-        for e in &records[barrier + 1..] {
-            let Change::Model { finish, usage, .. } = e.change else {
-                return Err(Error::Conflict);
-            };
-            let decision = engine.advance(&engine.ticket().clone(), input)?;
-            if let Action::Failed { error } = decision.action {
-                return Err(error.into());
-            }
-            if decision.action != Action::Generate || e.calls().next().is_some() {
-                return Err(Error::Conflict);
-            }
-            let write = engine.advance(
-                &decision.ticket,
-                Input::Model {
-                    completion: Completion {
-                        finish,
-                        usage,
-                        calls: vec![],
-                    },
-                },
-            )?;
-            if write.action
-                != (Action::Persist {
-                    write: Write::Model,
-                })
-            {
-                return Err(Error::Conflict);
-            }
-            input = Input::Committed {
-                revision: e.revision,
-            };
-        }
+        };
         use tuka_harness::context::compact::Progress;
-        let mut foreground = summary::Foreground {
+        let foreground = summary::Foreground {
             head: &user_id,
             progress: if session.compaction().is_some_and(|e| &e.run == ctx.run) {
                 Progress::Recorded
@@ -625,12 +384,15 @@ impl Agent {
                 Progress::Ready
             },
         };
+        let mut generation = generation::GenerationState {
+            agent: self,
+            key: &key,
+            staged,
+            foreground,
+            continuation: Tail::default(),
+        };
         let mut pending = None;
-        let mut calls = Vec::<Call>::new();
-        let mut question = None;
-        let mut prioritized = None;
-        let mut results = Vec::<(Output, Outcome, Vec<crate::FileChange>)>::new();
-        let mut continuation = Tail::default();
+        let mut batch = batch::ToolBatch::default();
         loop {
             let transition = engine.advance(&engine.ticket().clone(), input)?;
             report.usage = previous_usage;
@@ -638,103 +400,14 @@ impl Agent {
             report.model_calls = spent + engine.calls();
             input = match transition.action {
                 Action::Generate => {
-                    if ctx.cancel.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    let (mut request, checked) = if let Some((request, budget)) = staged.take() {
-                        (request, Some(budget))
-                    } else {
-                        let history =
-                            session.project(self.model.route(), session.entries().len())?;
-                        (
-                            self.generation_request(
-                                ctx,
-                                session,
-                                &key,
-                                history,
-                                std::mem::take(&mut continuation),
-                            )?,
-                            None,
-                        )
-                    };
-                    // Reserve the journal ID once, before any deltas or retry resets.
-                    let id = MessageId(Uuid::new_v4().to_string());
-                    let generation = foreground
-                        .generate(
-                            self,
-                            ctx,
-                            session,
-                            &mut engine,
-                            &id,
-                            (&mut request, checked),
-                        )
-                        .await;
+                    let generated = generation.next(session, ctx, &mut engine).await;
+                    // Foreground compaction may already have committed usage
+                    // even if the subsequent model generation failed.
                     report.usage = previous_usage;
                     report.usage.add(engine.usage());
-                    if ctx.steered() {
-                        self.notify(ctx, Signal::Preview(engine.ticket(), &id, &Preview::Reset));
-                        return Err(Error::Cancelled);
-                    }
-                    let generation = generation?;
-                    self.notify(ctx, Signal::Generated(&generation));
-                    let Generation {
-                        blocks,
-                        usage,
-                        finish,
-                        continuation: next,
-                    } = generation;
-                    let message = Message {
-                        role: Role::Assistant,
-                        blocks,
-                    };
-                    message.validate()?;
-                    calls.clear();
-                    results.clear();
-                    let mut dispatch = vec![];
-                    for b in &message.blocks {
-                        if let Content::Call(call) = &b.content {
-                            dispatch.push(Invocation::checked(
-                                call,
-                                self.registry.parallel(&call.name),
-                            )?);
-                            calls.push(call.clone());
-                        }
-                    }
-                    // The interaction is a non-blocking request. Admit it first,
-                    // even when the model listed a slow command before it. All
-                    // other tools retain their relative order and dispatch gates.
-                    prioritized = calls
-                        .iter()
-                        .position(|c| c.name == "ask_user")
-                        .filter(|i| *i > 0);
-                    if let Some(i) = prioritized {
-                        calls[..=i].rotate_right(1);
-                        dispatch[..=i].rotate_right(1);
-                    }
-                    if calls.is_empty() && finish == Finish::Answer && message.blocks.is_empty() {
-                        return Err(Error::Protocol);
-                    }
-                    continuation = next;
-                    pending = Some((
-                        id,
-                        Change::Model {
-                            context: if finish == Finish::Interrupted {
-                                vec![]
-                            } else {
-                                request.tail.context
-                            },
-                            message,
-                            usage,
-                            finish,
-                        },
-                    ));
-                    Input::Model {
-                        completion: Completion {
-                            calls: dispatch,
-                            finish,
-                            usage,
-                        },
-                    }
+                    let (model, completion) = generated?;
+                    pending = Some(model);
+                    Input::Model { completion }
                 }
                 Action::Persist { write } => {
                     if session.revision() != transition.revision {
@@ -742,51 +415,14 @@ impl Agent {
                     }
                     match write {
                         Write::Model => {
-                            let (id, change) = pending.take().ok_or(Error::Conflict)?;
-                            let entry = session.append_with_id(ctx.run, id, change)?;
+                            let model = pending.take().ok_or(Error::Conflict)?;
+                            let entry = session.append_with_id(ctx.run, model.id, model.change)?;
                             self.notify(ctx, Signal::Committed(entry));
+                            batch = model.batch;
                         }
-                        Write::Results => {
-                            if let Some(i) = prioritized.take() {
-                                calls[..=i].rotate_left(1);
-                                if i < results.len() {
-                                    results[..=i].rotate_left(1);
-                                } else {
-                                    // An interrupted wave left a gap before the question.
-                                    // Only the contiguous receipts can be committed. The
-                                    // entire unknown suffix remains behind owner review.
-                                    results.remove(0);
-                                }
-                            }
-                            let mut blocks = vec![];
-                            let mut outcomes = vec![];
-                            let mut edits = vec![];
-                            for (output, outcome, files) in results.drain(..) {
-                                if !files.is_empty() {
-                                    edits.push(crate::FileReceipt {
-                                        call_id: output.id.clone(),
-                                        files,
-                                    });
-                                }
-                                blocks.push(Content::Result(output).into());
-                                outcomes.push(outcome);
-                            }
-                            self.persist(
-                                session,
-                                ctx,
-                                Change::Results {
-                                    message: Message {
-                                        role: Role::Tool,
-                                        blocks,
-                                    },
-                                    outcomes,
-                                    edits,
-                                },
-                            )?;
-                        }
+                        Write::Results => self.persist(session, ctx, batch.take_results())?,
                         Write::Question => {
-                            let id = question.take().ok_or(Error::Conflict)?;
-                            let entry = session.record_question(id)?;
+                            let entry = session.record_question(batch.take_question()?)?;
                             self.notify(ctx, Signal::Committed(entry));
                         }
                     }
@@ -795,50 +431,11 @@ impl Agent {
                     }
                 }
                 Action::Dispatch { indices } => {
-                    // Engine grants a wave only after the model record committed.
-                    // Refill on *any* completion. Only the committed receipts need
-                    // declaration order; ToolFinished stays observable immediately.
                     let anchor = &session.last().ok_or(Error::Conflict)?.id;
-                    let interrupted = std::sync::atomic::AtomicBool::new(false);
-                    let jobs = indices
-                        .into_iter()
-                        .map(|i| {
-                            self.registry
-                                .execute(
-                                    ToolContext {
-                                        run: ctx,
-                                        anchor,
-                                        input: &user_id,
-                                        call: &calls[i],
-                                    },
-                                    policy,
-                                    &self.hooks,
-                                    &interrupted,
-                                )
-                                .map(move |result| (i, result))
-                        })
-                        .collect::<Vec<_>>();
-                    let mut wave = stream::iter(jobs)
-                        .buffer_unordered(self.config.parallelism)
-                        .collect::<Vec<_>>()
+                    let receipts = batch
+                        .dispatch_wave(self, ctx, policy, &user_id, anchor, indices)
                         .await;
-                    wave.sort_unstable_by_key(|(index, _)| *index);
-                    let mut receipts = Vec::with_capacity(wave.len());
-                    for (_, (output, outcome, files)) in wave {
-                        if outcome == Outcome::Question && question.is_none() {
-                            let id = MessageId(Uuid::new_v4().to_string());
-                            if calls.len() > 1 {
-                                self.notify(ctx, Signal::QuestionReady(&id, &calls[results.len()]));
-                            }
-                            question = Some(id);
-                        }
-                        receipts.push(Receipt {
-                            id: output.id.clone(),
-                            outcome,
-                        });
-                        report.tool_calls += 1;
-                        results.push((output, outcome, files));
-                    }
+                    report.tool_calls += receipts.len() as u64;
                     Input::ReturnedBatch { receipts }
                 }
                 Action::Finished => {
@@ -858,45 +455,6 @@ impl Agent {
                 Action::Failed { error } => return Err(error.into()),
                 _ => return Err(Error::Conflict),
             };
-        }
-    }
-
-    async fn generate(
-        &self,
-        ctx: &RunContext<'_>,
-        engine: &mut Engine,
-        id: &MessageId,
-        request: &Request<'_>,
-    ) -> Result<Generation> {
-        loop {
-            let ticket = engine.ticket().clone();
-            self.notify(ctx, Signal::Generating(&ticket));
-            let mut preview = |delta| {
-                if ctx.cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                if !engine.accepts_preview(ticket.effect, ticket.attempt) {
-                    return Err(Error::Conflict);
-                }
-                self.notify(ctx, Signal::Preview(&ticket, id, &delta));
-                Ok(())
-            };
-            let error = tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-                response=self.model.generate(request,&mut preview)=>match response {
-                    Ok(generation) => return Ok(generation),
-                    Err(error) => error,
-                },
-            };
-            self.notify(ctx, Signal::ModelError(&ticket, error));
-            let delay = self.model.retry_after(ticket.attempt, error).ok_or(error)?;
-            let reset = engine.advance(&ticket, Input::Retry)?;
-            self.notify(ctx, Signal::Preview(&reset.ticket, id, &Preview::Reset));
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-                _ = tokio::time::sleep(delay) => (),
-            }
         }
     }
 }

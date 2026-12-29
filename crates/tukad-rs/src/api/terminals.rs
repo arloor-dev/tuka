@@ -200,7 +200,7 @@ async fn stream(
     if let Some(replay) = sub.replay {
         response = response.header("x-terminal-replay", replay)
     }
-    let stop = h.shutdown.clone();
+    let stop = h.runs.shared.shutdown.clone();
     let frames = async_stream::stream! {
         loop{
             let frame=tokio::select!{biased;_=stop.cancelled()=>None,f=sub.next()=>f};

@@ -21,7 +21,7 @@
 
 后台 Shell 登记时仍校验权限、命令与工作目录。`queued` 表示已登记，执行器开始处理后进入 `running`。同一工作区的前后台 Shell、文件写入与子任务不再相互排队。同一会话最多同时有 16 个活跃任务，同一运行累计可登记 32 个任务。`await_task` 一次最多等待 8 个 ID，不是任务并发上限。跨代理或通过 Shell 修改同一文件时，调用方应协调写入顺序。设备控制仍受各自的控制租约约束，已完成任务的输出按用户共享 [32 MiB 淘汰预算](../crates/tuka-agent/src/tasks/retention.rs)。
 
-同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过[宿主的子任务事件](../crates/tukad-rs/src/worker.rs)向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
+同步和后台执行期间，浏览器和电脑子 Agent 均持续写自身会话和运行日志，并通过[宿主的子任务事件](../crates/tukad-rs/src/run/events.rs)向原调用子代理卡片推送实时进度、截图、累计用量与压缩事件，并在终态时通过 `subagent_task_updated` 及会话回放投影（不改写模型历史）把最终结果原位回填到原子代理卡片。主回合接管实时引导时，子 Agent 不自行消费引导；后台任务不读取主会话的新引导。
 
 ## 等待、取消与两端卡片接口
 
@@ -84,7 +84,13 @@
    - **终态到达**：后台任务进入终态且未被 `await_task` 取走时，在下一次主模型请求前自动注入终态结果；对应模型事件提交后才算送达。未确认的投递若被压缩掉，仍按正常终态通知补投。子 Agent 的公开结果正文与截图引用完整投递，不按字节截断，也不占用 Shell 预算。主模型请求仍受模型上下文窗口限制。
    - **上下文压缩后（每个任务每个压缩点至多 1 次）**：仅在启动回执已不在有效历史中时恢复活动任务及可用日志路径。对于当前用户回合内未过期、已确认的终态任务，若原投递事件（自动通知或 `await_task` 响应）已不可见，仅补 `task_id`、`tool`、`status` 和可选的 `exit_code`，不重放输出、子 Agent 正文或截图。可用 `await_task` 按 ID 再取结果。索引排在新通知和活动提醒之后，合并使用每批 8000 字节中 Shell 预览和日志路径用剩的预算；请求超限重试时缩减预算，未放下的条目留待后续请求。
    - **新用户回合首轮（1 次）**：用户发送新消息时，若上一回合留有仍在运行的后台任务，在首轮补注 1 次活动状态摘要。
-5. [Runtime](../crates/tuka-runtime/src/agent.rs) 把投递上下文与模型输出一起保存到 `Change::Model`。预览或生成压缩摘要不算确认。桌面兼容库由[存储层](../crates/tuka-store/src/desktop/tasks.rs)在写事务内同步 `tuka_async_tasks` 的通知元数据；`metadata-async-*` 是兼容事件格式，不是另一个普通用户输入。
+5. [Runtime](../crates/tuka-runtime/src/agent/generation.rs) 把投递上下文与模型输出一起保存到 `Change::Model`。预览或生成压缩摘要不算确认。桌面兼容库由[存储层](../crates/tuka-store/src/desktop/tasks.rs)在写事务内同步 `tuka_async_tasks` 的通知元数据；`metadata-async-*` 是兼容事件格式，不是另一个普通用户输入。
+
+[持久契约](../crates/tuka-store/src/task_contract.rs)统一定义任务工具和子会话的对应关系、启动回执、显式领取回执以及自动投递元数据。`DeliveryMetaV1` 沿用原字段，不给历史 JSON 加版本键。[旧任务视图](../crates/tuka-store/src/desktop/tasks/history.rs)负责解释兼容记录。
+
+[TaskBook](../crates/tuka-agent/src/tasks/book.rs)按会话管理运行句柄、持久修订号和观察者。更换模型或配置时，只有相同 Scope 和同一记录存储才能复用任务表。[执行器](../crates/tuka-agent/src/tasks/executor.rs)保留启动时的权限与路由，[客户端投影](../crates/tuka-agent/src/tasks/projection.rs)负责卡片与结果展示。[任务工具](../crates/tuka-agent/src/tasks/tools.rs)用运行、模型事件和调用 ID 预留显式领取，工具结果提交后再确认。
+
+[投递扫描](../crates/tuka-agent/src/tasks/delivery/timeline.rs)先取得可能的创建事件位置，在锁外检查已提交的结果批次和带上下文的模型事件，再在任务表锁内核对任务、领取和过期状态。位置由当前 Session 随日志推进，重开或回滚后重建，分叉不继承父会话的领取权。这里不保存结果正文、图片或模型请求。
 
 重启时，[任务恢复](../crates/tuka-agent/src/tasks/state.rs)根据会话内已提交的回执核对领取状态，不能只凭内存中的任务状态判断是否已投递。
 
@@ -102,7 +108,7 @@
 从根目录运行以下用例。后台命令测试使用临时工作区，模型响应来自本地夹具。
 
 ```sh
-python3 scripts/build-tukad.py test -- -p tuka-agent --test tasks
+python3 scripts/build-tukad.py test -- -p tuka-agent --lib --test tasks --test control_children
 python3 scripts/build-tukad.py test -- -p tukad-rs --test http background_shell
 python3 scripts/test-desktop.py regression --platform windows --suite async-client session-runs
 ```

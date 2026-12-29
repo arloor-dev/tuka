@@ -171,18 +171,12 @@ impl Retention {
             for owner in owners {
                 for e in journal.read(owner)? {
                     if let Change::Model { context, .. } = e.change {
-                        for note in context
-                            .into_iter()
-                            .filter(|n| n.source == "tuka_async_delivery")
+                        for id in context
+                            .iter()
+                            .filter_map(DeliveryRef::read)
+                            .flat_map(DeliveryRef::terminal)
                         {
-                            for id in note.metadata["terminal"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                            {
-                                seen.insert((owner, TaskId(id.to_owned())));
-                            }
+                            seen.insert((owner, TaskId(id.to_owned())));
                         }
                     }
                 }
@@ -221,41 +215,28 @@ impl Eviction {
     /// Caller serializes a profile replacement while publishing the CAS.
     /// A competing task commit or rollback invalidates this plan.
     pub fn apply(self, store: &dyn Documents, live: Option<&Tasks>) -> Result<()> {
-        let mut guard = if let Some(tasks) = live {
-            if tasks.shared.scope != self.scope {
-                return Err(Error::Conflict);
-            }
-            let b = tasks.shared.book.lock().map_err(|_| Error::Storage)?;
-            if b.revision != self.revision
-                || b.unavailable
-                || b.tokens.keys().any(|id| self.ids.contains_key(id))
-            {
-                return Err(Error::Conflict);
-            }
-            Some(b)
-        } else {
-            None
-        };
-        let mut state = if let Some(b) = guard.as_ref() {
-            b.state.clone()
-        } else {
-            let d = store.get(&self.scope, KEY)?.ok_or(Error::Conflict)?;
-            if d.revision != self.revision {
-                return Err(Error::Conflict);
-            }
-            State::restore(&self.scope, &d.body)?
-        };
-        state.expire(&self.ids)?;
-        let body = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
-        let revision = store.put(&self.scope, KEY, self.revision, &body)?;
-        if let Some(b) = guard.as_mut() {
-            b.revision = revision;
-            b.state = state;
-            b.images.retain(|id, _| !self.ids.contains_key(id));
-        }
         if let Some(tasks) = live {
-            tasks.shared.changed.send_modify(|n| *n = n.wrapping_add(1));
+            return tasks
+                .shared
+                .evict(&self.scope, self.revision, &self.ids, store);
         }
+        let d = store.get(&self.scope, KEY)?.ok_or(Error::Conflict)?;
+        if d.revision != self.revision {
+            return Err(Error::Conflict);
+        }
+        let mut state = State::restore(&self.scope, &d.body)?;
+        persist_expiration(&mut state, &self.ids, store, self.revision)?;
         Ok(())
     }
+}
+
+pub(super) fn persist_expiration(
+    state: &mut State,
+    ids: &HashMap<TaskId, bool>,
+    store: &dyn Documents,
+    revision: u64,
+) -> Result<u64> {
+    state.expire(ids)?;
+    let body = serde_json::to_vec(state).map_err(|_| Error::Storage)?;
+    store.put(&state.owner, KEY, revision, &body)
 }

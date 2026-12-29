@@ -25,11 +25,11 @@ fn sse(
         .into_response()
 }
 pub(super) async fn global(State(h): App, Extension(c): Extension<Caller>) -> Response {
-    let mut updates = h.updates.subscribe();
+    let mut updates = h.runs.updates.subscribe();
     sse(async_stream::stream! {
         yield frame("feishu_status",&json!({"type":"feishu_status","timestamp":view::stamp(tuka_store::queue::now_ms()),"payload":h.feishu_status()}));
         loop{
-            let next=tokio::select!{biased;_=h.shutdown.cancelled()=>break,v=updates.recv()=>v};
+            let next=tokio::select!{biased;_=h.runs.shared.shutdown.cancelled()=>break,v=updates.recv()=>v};
             // Disconnect slow subscribers so the next connection repairs its
             // initial snapshot instead of silently missing invalidations.
             let Ok(item)=next else{break};
@@ -41,11 +41,11 @@ pub(super) async fn global(State(h): App, Extension(c): Extension<Caller>) -> Re
 impl Host {
     fn page(&self, sid: &str, pos: &Position, caller: &Caller) -> Reply<Value> {
         let lane = self.lookup_lane(sid)?;
-        let slot = self.slot(sid)?;
+        let slot = self.runs.slot(sid)?;
         let mut page = slot.tape.page(
             &lane,
             pos.run_id.as_deref(),
-            &self.boot,
+            &self.runs.shared.boot,
             &pos.boot_id,
             pos.cursor,
         )?;
@@ -123,7 +123,7 @@ fn stream(
         .clone()
         .filter(|s| !s.is_empty())
         .ok_or(Failure(StatusCode::CONFLICT, "stale_run"))?;
-    let tape = h.slot(&sid)?.tape.clone();
+    let tape = h.runs.slot(&sid)?.tape.clone();
     let mut updates = tape.subscribe();
     Ok(sse(async_stream::stream! {
         let mut announced=false;
@@ -139,7 +139,7 @@ fn stream(
             }
             if !announced{
                 announced=true;
-                let mut session=json!({"runId":pos.run_id,"sessionId":sid,"bootId":h.boot,"historyEpoch":page["historyEpoch"]});
+                let mut session=json!({"runId":pos.run_id,"sessionId":sid,"bootId":h.runs.shared.boot,"historyEpoch":page["historyEpoch"]});
                 if let Some((is_new,title,model))=&legacy{
                     session["isNew"]=json!(is_new);
                     session["title"]=json!(title);
@@ -192,7 +192,7 @@ fn stream(
                 last_continuation=Some(continuation);
             }
             yield frame("cursor",&cursor);
-            tokio::select!{biased;_=h.shutdown.cancelled()=>break,r=updates.changed()=>if r.is_err(){break}}
+            tokio::select!{biased;_=h.runs.shared.shutdown.cancelled()=>break,r=updates.changed()=>if r.is_err(){break}}
         }
     }))
 }
@@ -214,14 +214,14 @@ pub(super) async fn legacy(
     let title = if new {
         title
     } else {
-        h.queue.title(&receipt.session_id)?
+        h.runs.queue.title(&receipt.session_id)?
     };
-    let slot = h.slot(&receipt.session_id)?;
+    let slot = h.runs.slot(&receipt.session_id)?;
     let mut updates = slot.tape.subscribe();
     h.start_legacy(&receipt.session_id, slot.clone(), &receipt.run_id)?;
     loop {
         updates.borrow_and_update();
-        let lane = h.queue.lane(&receipt.session_id)?;
+        let lane = h.runs.queue.lane(&receipt.session_id)?;
         if slot.tape.matches(&receipt.run_id)
             || lane
                 .active
@@ -230,7 +230,7 @@ pub(super) async fn legacy(
         {
             let pos = Position {
                 run_id: Some(receipt.run_id),
-                boot_id: h.boot.clone(),
+                boot_id: h.runs.shared.boot.clone(),
                 cursor: 0,
             };
             let model = h.connection_name(&receipt.session_id)?;
@@ -242,6 +242,6 @@ pub(super) async fn legacy(
                 Some((new, title, model)),
             );
         }
-        tokio::select! {biased;_=h.shutdown.cancelled()=>return Err(Error::Cancelled.into()),r=updates.changed()=>r.map_err(|_|Error::Storage)?}
+        tokio::select! {biased;_=h.runs.shared.shutdown.cancelled()=>return Err(Error::Cancelled.into()),r=updates.changed()=>r.map_err(|_|Error::Storage)?}
     }
 }

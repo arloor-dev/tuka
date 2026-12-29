@@ -19,7 +19,8 @@ impl Link {
     fn set(&mut self, h: &Host, next: Value) {
         if self.status != next {
             self.status = next;
-            h.publish("weixin_status", json!({"status":self.status}));
+            h.runs
+                .publish("weixin_status", json!({"status":self.status}));
         }
     }
 }
@@ -49,24 +50,24 @@ impl Host {
         })
     }
     pub(crate) fn weixin_reconnect(self: &Arc<Self>) -> Result<()> {
-        if let Some(a) = self.queue.weixin()? {
-            self.queue.checkpoint_weixin(&a, None, Some(0))?;
+        if let Some(a) = self.runs.queue.weixin()? {
+            self.runs.queue.checkpoint_weixin(&a, None, Some(0))?;
         }
         self.reload_weixin()
     }
     pub(super) fn reload_weixin(self: &Arc<Self>) -> Result<()> {
         let mut link = self.channels.wx.lock().map_err(|_| Error::Storage)?;
-        let account = self.queue.weixin()?;
+        let account = self.runs.queue.weixin()?;
         link.stop.cancel();
         let Some(acct) = account else {
             link.set(self, json!({"state":"unconfigured","bound":false}));
             return Ok(());
         };
-        link.stop = self.shutdown.child_token();
+        link.stop = self.runs.shared.shutdown.child_token();
         link.set(self, snapshot(&acct, "connecting", ""));
         let stop = link.stop.clone();
         let h = self.clone();
-        self.workers.spawn(async move {
+        self.runs.shared.workers.spawn(async move {
             let _guard = h.channels.wx_monitor.lock().await;
             if stop.is_cancelled() {
                 return;
@@ -115,7 +116,7 @@ impl Host {
                     ))
                     .await;
                 }
-                self.queue.checkpoint_weixin(&a, None, Some(0))?;
+                self.runs.queue.checkpoint_weixin(&a, None, Some(0))?;
                 a.paused_until = 0;
                 self.update_weixin(stop, &a, "connecting", "");
             }
@@ -126,7 +127,8 @@ impl Host {
             let batch = match bot.updates(&a.cursor, poll).await {
                 Err(Wire::Api(-14)) => {
                     a.paused_until = now_ms() as i64 + 3600_000;
-                    self.queue
+                    self.runs
+                        .queue
                         .checkpoint_weixin(&a, None, Some(a.paused_until))?;
                     continue;
                 }
@@ -168,7 +170,11 @@ impl Host {
                 }
             }
             if ok && !cursor.is_empty() && cursor != a.cursor {
-                ok = self.queue.checkpoint_weixin(&a, Some(cursor), None).is_ok();
+                ok = self
+                    .runs
+                    .queue
+                    .checkpoint_weixin(&a, Some(cursor), None)
+                    .is_ok();
                 if ok {
                     a.cursor = cursor.to_owned()
                 }
@@ -226,14 +232,17 @@ impl Host {
             workspace_file: String::new(),
             file_digest: String::new(),
         };
-        if self.queue.channel_seen(&route)? {
+        if self.runs.queue.channel_seen(&route)? {
             return Ok(());
         }
         let token = field(msg, "context_token");
         if !token.is_empty() {
-            self.queue.set_weixin_context(acct, &route.peer, token)?
+            self.runs
+                .queue
+                .set_weixin_context(acct, &route.peer, token)?
         }
         let context = self
+            .runs
             .queue
             .weixin_context(acct, &route.peer)?
             .unwrap_or_default();
@@ -250,11 +259,13 @@ impl Host {
             .next()
             .is_some_and(|x| x.eq_ignore_ascii_case("/unbind"))
         {
-            if self.queue.take_channel_command(&route)? && self.weixin_remove(Some(acct)).await? {
+            if self.runs.queue.take_channel_command(&route)?
+                && self.weixin_remove(Some(acct)).await?
+            {
                 // Logout stops this monitor. Only the one-shot confirmation
                 // may outlive it, addressed to the original requester.
                 let bot = bot.clone();
-                self.workers.spawn(async move{
+                self.runs.shared.workers.spawn(async move{
                     let _=timeout(Duration::from_secs(5),bot.send(&route.peer,&context,text("已解除当前微信连接。如需再次使用，请在 Tuka 桌面端「设置 → 微信」重新扫码。"))).await;
                 });
             }
@@ -268,7 +279,7 @@ impl Host {
             match self.weixin_input(bot, &mut route, &sid, items, body).await {
                 Ok(input) => self.enqueue_channel(&key, &sid, &route, input)?,
                 Err(notice) => {
-                    if !self.queue.take_channel_command(&route)? {
+                    if !self.runs.queue.take_channel_command(&route)? {
                         return Ok(());
                     }
                     notice.into()

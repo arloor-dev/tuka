@@ -9,7 +9,7 @@ pub mod logs;
 mod maintenance;
 pub(crate) mod tasks;
 pub(crate) use bridge::{discard_changes, flush};
-pub use tasks::TaskHistory;
+pub use tasks::{SavedTask, TaskHistory};
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {

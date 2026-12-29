@@ -57,7 +57,7 @@ impl Host {
         }
         self.store.save_media(
             APP,
-            self.queue.owner(),
+            self.runs.queue.owner(),
             Object {
                 name,
                 mime,
@@ -135,7 +135,7 @@ impl Host {
                             host.save_upload(upload)?
                         } else {
                             let id = reference(a.url.trim()).ok_or(Error::Input)?;
-                            host.store.media_info(APP, host.queue.owner(), id)?
+                            host.store.media_info(APP, host.runs.queue.owner(), id)?
                         };
                         if info.mime != mime {
                             return Err(Error::Input);
@@ -185,7 +185,7 @@ impl Host {
                     serde_json::from_value(item.clone()).map_err(|_| Error::Input)?
                 };
                 let id = reference(a.url.trim()).ok_or(Error::Input)?;
-                let info = self.store.media_info(APP, self.queue.owner(), id)?;
+                let info = self.store.media_info(APP, self.runs.queue.owner(), id)?;
                 if direct && key == "images" {
                     account_image(&info, &mut image_bytes)?;
                 }

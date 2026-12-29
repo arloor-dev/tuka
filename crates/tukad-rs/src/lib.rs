@@ -10,6 +10,7 @@ mod http;
 mod idle;
 mod remote;
 mod retention;
+mod run;
 pub mod settings;
 mod tape;
 mod telemetry;
@@ -18,6 +19,7 @@ mod title;
 mod tunnel;
 mod view;
 mod worker;
+use run::{RunCoordinator, RunResources, Slot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,8 +29,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Semaphore, broadcast};
-use tokio_util::task::TaskTracker;
+use tokio::sync::Semaphore;
 use tuka_agent::main_agent::{APP, Local, MainAgent, PRIMARY};
 use tuka_runtime::{
     CancellationToken, Documents, Error, Model, Result, Scope, Session, message::RunId,
@@ -42,9 +43,7 @@ use uuid::Uuid;
 pub use api::router;
 pub struct Host {
     services: Arc<Services>,
-    queue: Queue,
-    slots: Mutex<HashMap<String, Arc<Slot>>>,
-    updates: broadcast::Sender<Arc<Notice>>,
+    runs: RunCoordinator,
 }
 // A private chat, group or topic gets its own FIFO, slot cache and events.
 // All owners use the same lifecycle, permissions, capacity and live settings.
@@ -61,14 +60,10 @@ pub struct Services {
     store: Arc<Store>,
     terminals: Arc<terminal::Manager>,
     local: Local,
-    boot: String,
     instance: String,
     secret: [u8; 32],
     ticket_salt: [u8; 32],
-    workers: TaskTracker,
-    capacity: Semaphore,
     uploads: Arc<Semaphore>,
-    shutdown: CancellationToken,
     remote: remote::Remote,
     channels: channels::Channels,
     telemetry: std::sync::OnceLock<Option<Arc<telemetry::Telemetry>>>,
@@ -81,125 +76,6 @@ pub struct Services {
 pub(crate) struct Notice {
     kind: &'static str,
     value: Value,
-}
-#[derive(Default)]
-struct Slot {
-    scheduled: AtomicBool,
-    used: AtomicU64,
-    gate: Arc<tokio::sync::Mutex<()>>,
-    finishing: tokio::sync::Mutex<()>,
-    profile: Mutex<Option<Arc<MainAgent>>>,
-    generation: AtomicU64,
-    catalog_generation: AtomicU64,
-    cancel: Mutex<Option<(RunId, CancellationToken)>>,
-    summary: Mutex<Option<(u64, CancellationToken)>>,
-    tape: Arc<tape::Tape>,
-}
-
-impl Slot {
-    /// A terminal SSE frame or idle snapshot may already be visible while
-    /// the worker is publishing its final notices. Wait only for that step,
-    /// never for a model call, an active tool, or another control operation.
-    async fn control_gate(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        let _finishing = self.finishing.lock().await;
-        self.gate
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Conflict)
-    }
-    fn touch(self: &Arc<Self>) -> Arc<Self> {
-        self.used
-            .store(tuka_store::queue::now_ms(), Ordering::Relaxed);
-        self.clone()
-    }
-    fn idle(self: &Arc<Self>) -> bool {
-        Arc::strong_count(self) == 1
-            && !self.tape.subscribed()
-            && self.gate.try_lock().is_ok()
-            && self.profile.try_lock().is_ok_and(|profile| {
-                profile.as_ref().is_none_or(|p| {
-                    Arc::strong_count(p) == 1 && matches!(p.tasks.active(), Ok(false))
-                })
-            })
-    }
-    fn current(&self) -> Result<Option<Arc<MainAgent>>> {
-        Ok(self.profile.lock().map_err(|_| Error::Storage)?.clone())
-    }
-    fn runtime(&self, host: &Host, session: &Session) -> Result<Arc<MainAgent>> {
-        let mut inner = self.profile.lock().map_err(|_| Error::Storage)?;
-        let generation = host.config_generation.load(Ordering::Acquire).wrapping_add(
-            host.profiles()
-                .settings
-                .as_ref()
-                .and_then(|s| s.mcp.as_ref())
-                .map_or(0, |m| m.generation()),
-        );
-        let catalog = host
-            .profiles()
-            .settings
-            .as_ref()
-            .map_or(0, |s| s.catalog_generation());
-        let mut selected = host.selected(&session.scope().session)?;
-        if let Some(p) = &*inner {
-            // A checkpoint invalidates the frozen prefix at the next safe
-            // turn boundary. Never replace a live worker's task registry.
-            let mark = session.snapshot_marker();
-            if p.snapshot.checkpoint() == mark
-                && self.generation.load(Ordering::Relaxed) == generation
-                && self.catalog_generation.load(Ordering::Relaxed) == catalog
-                && p.agent.route() == selected.model.route()
-                && p.thinking == selected.local.thinking
-            {
-                return Ok(p.clone());
-            }
-        }
-        if selected.name.starts_with("responses-")
-            && let Some(s) = &host.profiles().settings
-        {
-            s.hosted_prefix(
-                session,
-                &mut selected,
-                &host.store,
-                host.queue.lane(&session.scope().session)?.running(),
-            )?;
-        }
-        let local = host.for_session(&session.scope().session, selected.local)?;
-        let main = MainAgent::bind(
-            session,
-            host.store.clone(),
-            selected.model,
-            &local,
-            inner.as_deref(),
-        )?
-        .with_hook(self.tape.clone())
-        .with_hook(Arc::new(worker::Observer {
-            tape: self.tape.clone(),
-            events: host.updates.clone(),
-            boot: host.boot.clone(),
-            queue: host.queue.clone(),
-        }));
-        let main = match host.queue.inherited(&session.scope().session)? {
-            Some(info) => main.with_hook(Arc::new(tuka_agent::main_agent::SideChat(info))),
-            None => main,
-        };
-        let main = Arc::new(main);
-        self.tape.bind(&main)?;
-        if inner.is_none() {
-            host.task_events(main.tasks.book())?;
-        }
-        self.generation.store(generation, Ordering::Relaxed);
-        self.catalog_generation.store(catalog, Ordering::Relaxed);
-        *inner = Some(main.clone());
-        Ok(main)
-    }
-    fn cancel(&self, id: &str) -> Result<()> {
-        if let Some((run, token)) = &*self.cancel.lock().map_err(|_| Error::Storage)?
-            && id == run.0
-        {
-            token.cancel();
-        }
-        Ok(())
-    }
 }
 fn code(e: Error) -> &'static str {
     match e {
@@ -344,11 +220,9 @@ impl Host {
             return Err(Error::Conflict);
         }
         queue.recover()?;
-        let remote = remote::Remote::new(local.headless.then_some((&instance, &token)));
+        let remote = remote::Remote::new(local.headless.then_some((&instance, token)));
         Ok(Arc::new(Self {
-            queue,
-            slots: Mutex::default(),
-            updates: broadcast::channel(256).0,
+            runs: RunCoordinator::new(queue, RunResources::new()),
             services: Arc::new(Services {
                 terminals: terminal::Manager::new(
                     profiles
@@ -362,17 +236,13 @@ impl Host {
                 store,
                 local,
                 instance,
-                boot: Uuid::new_v4().to_string(),
                 secret: Sha256::digest(token.as_bytes()).into(),
                 ticket_salt: {
                     let mut salt = [0; 32];
                     getrandom::fill(&mut salt).map_err(|_| Error::Storage)?;
                     salt
                 },
-                workers: TaskTracker::new(),
-                capacity: Semaphore::new(16),
                 uploads: Arc::new(Semaphore::new(4)),
-                shutdown: CancellationToken::new(),
                 remote,
                 channels: channels::Channels::new()?,
                 telemetry: Default::default(),
@@ -384,7 +254,7 @@ impl Host {
         }))
     }
     pub fn boot_id(&self) -> &str {
-        &self.boot
+        &self.runs.shared.boot
     }
     pub fn instance_id(&self) -> &str {
         &self.instance
@@ -396,14 +266,14 @@ impl Host {
         http::serve(
             socket,
             router(self.clone()),
-            self.shutdown.clone(),
+            self.runs.shared.shutdown.clone(),
             std::time::Duration::from_secs(10),
         )
         .await
         .map_err(|_| Error::Transport)
     }
     pub async fn stopped(&self) {
-        self.shutdown.cancelled().await
+        self.runs.shared.shutdown.cancelled().await
     }
     fn headless(&self) -> bool {
         self.local.headless
@@ -419,28 +289,14 @@ impl Host {
             runs.close()
         }
         self.terminals.disable();
-        self.shutdown.cancel()
+        self.runs.shared.shutdown.cancel()
     }
     pub async fn shutdown(&self) -> Result<()> {
         self.stop();
         self.terminals.shutdown().await;
-        self.workers.close();
-        self.workers.wait().await;
-        let all = self
-            .slots
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut result = Ok(());
-        for slot in all {
-            if let Some(profile) = slot.current()?
-                && let Err(e) = profile.tasks.shutdown().await
-            {
-                result = Err(e)
-            }
-        }
+        self.runs.shared.workers.close();
+        self.runs.shared.workers.wait().await;
+        let result = self.runs.shutdown_tasks().await;
         self.local.controllers.close_browser().await;
         if let Some(Some(telemetry)) = self.telemetry.get() {
             telemetry.clone().shutdown().await;
@@ -448,40 +304,52 @@ impl Host {
         self.store.checkpoint()?;
         result
     }
-    fn slot(&self, sid: &str) -> Result<Arc<Slot>> {
-        if sid.is_empty()
-            || sid.len() > 128
-            || !sid
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    fn runtime(&self, slot: &Slot, session: &Session) -> Result<Arc<MainAgent>> {
+        let mut inner = slot.profile.lock().map_err(|_| Error::Storage)?;
+        let sid = &session.scope().session;
+        // Read the generation first. A concurrent settings publication can
+        // invalidate this binding, never label an older profile as current.
+        let generation = self.config_generation.load(Ordering::Acquire);
+        let profiles = self.profiles();
+        let settings = profiles.settings.as_ref();
+        let mut binding = run::Binding {
+            generation: generation.wrapping_add(
+                settings
+                    .and_then(|s| s.mcp.as_ref())
+                    .map_or(0, |m| m.generation()),
+            ),
+            catalog: settings.map_or(0, |s| s.catalog_generation()),
+            selected: self.selected_from(sid, &profiles)?,
+        };
+        if let Some(main) = inner.as_ref()
+            && binding.reusable(slot, session, main)
         {
-            return Err(Error::Input);
+            return Ok(main.clone());
         }
-        if let Some(slot) = self.slots.lock().map_err(|_| Error::Storage)?.get(sid) {
-            return Ok(slot.touch());
+        if binding.selected.name.starts_with("responses-")
+            && let Some(s) = settings
+        {
+            s.hosted_prefix(
+                session,
+                &mut binding.selected,
+                &self.store,
+                self.runs.queue.lane(sid)?.running(),
+            )?;
         }
-        self.queue.lane(sid)?;
-        let mut slots = self.slots.lock().map_err(|_| Error::Storage)?;
-        // A slot is a cache of durable state. Live workers and readers pin
-        // theirs. Only idle sessions can be evicted, including stale tapes.
-        if !slots.contains_key(sid) {
-            while slots.len() >= 24 {
-                let Some(key) = slots
-                    .iter()
-                    .filter(|(_, s)| s.idle())
-                    .min_by_key(|(_, s)| s.used.load(Ordering::Relaxed))
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                slots.remove(&key);
-            }
-        }
-        Ok(slots.entry(sid.to_string()).or_default().touch())
+        binding.selected.local = self.for_session(sid, binding.selected.local)?;
+        let main = binding.bind(
+            slot,
+            session,
+            &self.runs,
+            self.store.clone(),
+            inner.as_deref(),
+        )?;
+        *inner = Some(main.clone());
+        Ok(main)
     }
     fn for_session(&self, sid: &str, mut local: Local) -> Result<Local> {
-        local.channel_session = self.queue.channel_session(sid)?;
-        if let Some(binding) = self.queue.workspace(sid)? {
+        local.channel_session = self.runs.queue.channel_session(sid)?;
+        if let Some(binding) = self.runs.queue.workspace(sid)? {
             let current = self.live_local();
             local.sources = current.sources.bound_project(&binding.roots)?;
             local.commands = local.sources.grants(&current.sources, &current.commands)?;
@@ -489,50 +357,18 @@ impl Host {
         Ok(local)
     }
     fn session(&self, sid: &str) -> Result<Session> {
-        self.queue.lane(sid)?;
+        self.runs.queue.lane(sid)?;
         if self.profiles().settings.is_some()
             && let Ok(selected) = self.selected(sid)
         {
-            self.queue.bind_history(
+            self.runs.queue.bind_history(
                 sid,
                 &selected.name,
                 selected.model.route(),
                 &selected.local.thinking,
             )?;
         }
-        Session::open(self.queue.scope(sid), self.store.clone())
-    }
-    fn changed(&self, lane: &Lane) {
-        if self.queue.shared_runs() {
-            worker::publish_lane(&self.queue, &self.updates, &self.boot, lane);
-        }
-        if let Ok(slot) = self.slot(&lane.session) {
-            if let Ok(active) = slot.summary.lock()
-                && let Some((revision, token)) = &*active
-                && (*revision != lane.revision || !lane.idle_ready())
-            {
-                token.cancel()
-            }
-            slot.tape.changed()
-        }
-    }
-    fn publish(&self, kind: &'static str, mut value: Value) {
-        if kind == "run_finished"
-            && value["source"] != "manual_compaction"
-            && value["status"] != "cancelled"
-            && let Some(sid) = value["sessionId"].as_str()
-            && let Ok(title) = self.queue.title(sid)
-            && !title.trim().is_empty()
-        {
-            value["sessionTitle"] = json!(title);
-        }
-        if matches!(kind, "session_updated" | "run_started" | "run_finished")
-            && let Some(sid) = value["sessionId"].as_str()
-            && let Ok(Some(side)) = self.queue.inherited(sid)
-        {
-            value["parentSessionId"] = json!(side.parent_session_id)
-        }
-        let _ = self.updates.send(Arc::new(Notice { kind, value }));
+        Session::open(self.runs.queue.scope(sid), self.store.clone())
     }
 }
 

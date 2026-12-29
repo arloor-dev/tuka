@@ -20,15 +20,15 @@ impl Host {
         let mut cmd = Command::fresh(action);
         cmd.target_event_id = edit.event_id;
         if !edit.operation_id.is_empty() {
-            if !self.queue.shared_runs() && delete {
+            if !self.runs.queue.shared_runs() && delete {
                 return Err(Failure::disabled());
             }
             cmd.operation_id = edit.operation_id;
             cmd.issued_at = edit.issued_at.ok_or(Error::Input)?;
             cmd.history_epoch = edit.history_epoch.ok_or(Error::Input)?;
             cmd.expected_revision = edit.expected_revision.ok_or(Error::Input)?;
-            if self.queue.lookup(&cmd.operation_id)?.is_some() {
-                let old = self.queue.edit_history(sid, &cmd, None)?;
+            if self.runs.queue.lookup(&cmd.operation_id)?.is_some() {
+                let old = self.runs.queue.edit_history(sid, &cmd, None)?;
                 if old.state != if delete { "deleted" } else { "rolled_back" } {
                     return Err(Error::Conflict.into());
                 }
@@ -51,7 +51,7 @@ impl Host {
         {
             return Err(Failure(StatusCode::CONFLICT, "session_busy"));
         }
-        let slot = self.slot(sid)?;
+        let slot = self.runs.slot(sid)?;
         let busy = || Failure(StatusCode::CONFLICT, "session_busy");
         let guard = if lane.running() {
             None
@@ -59,7 +59,7 @@ impl Host {
             Some(slot.control_gate().await.map_err(|_| busy())?)
         };
         let mut session = self.session(sid)?;
-        let inherited = self.queue.inherited(sid)?;
+        let inherited = self.runs.queue.inherited(sid)?;
         let keep = if delete {
             0
         } else {
@@ -93,9 +93,9 @@ impl Host {
         let (_guard, stopped) = if let Some(guard) = guard {
             (guard, None)
         } else {
-            let stop = self.queue.stop_for_rollback(sid, &cmd)?;
+            let stop = self.runs.queue.stop_for_rollback(sid, &cmd)?;
             slot.cancel(&stop.run().0)?;
-            self.changed(&self.queue.lane(sid)?);
+            self.runs.changed(&self.runs.queue.lane(sid)?);
             let guard = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 slot.gate.clone().lock_owned(),
@@ -113,13 +113,13 @@ impl Host {
             (guard, Some(stop))
         };
         let children = if delete {
-            self.queue.branches(sid)?
+            self.runs.queue.branches(sid)?
         } else {
             vec![]
         };
         let slots = children
             .iter()
-            .map(|s| self.slot(&s.lane.session))
+            .map(|s| self.runs.slot(&s.lane.session))
             .collect::<Result<Vec<_>>>()?;
         let mut locks = Vec::new();
         let mut branches = Vec::new();
@@ -139,7 +139,7 @@ impl Host {
         let retirement = self
             .task_book(&slot, session.scope())?
             .retirement(&session.entries()[..keep])?;
-        self.queue.edit_history(
+        self.runs.queue.edit_history(
             sid,
             &cmd,
             Some(tuka_store::queue::HistoryEdit {
@@ -151,34 +151,33 @@ impl Host {
             }),
         )?;
         for (s, child) in slots.iter().zip(children) {
-            *s.profile.lock().map_err(|_| Error::Storage)? = None;
-            s.tape.reset()?;
-            self.publish(
+            s.reset_history()?;
+            self.runs.publish(
                 "session_deleted",
                 json!({"sessionId":child.lane.session,"parentSessionId":sid}),
             );
         }
-        *slot.profile.lock().map_err(|_| Error::Storage)? = None;
-        slot.tape.reset()?;
+        slot.reset_history()?;
         if delete {
             let mut payload = json!({"sessionId":sid});
             if let Some(info) = inherited {
                 payload["parentSessionId"] = json!(info.parent_session_id)
             }
-            self.publish("session_deleted", payload);
+            self.runs.publish("session_deleted", payload);
         } else {
             if !lane.running()
                 && let Some(request) = lane.pending_question()
             {
-                self.publish(
+                self.runs.publish(
                     "user_question_resolved",
                     json!({
                         "sessionId":sid,"requestId":request,"status":"cancelled"
                     }),
                 );
             }
-            self.changed(&self.queue.lane(sid)?);
-            self.publish("session_updated", json!({"sessionId":sid}));
+            self.runs.changed(&self.runs.queue.lane(sid)?);
+            self.runs
+                .publish("session_updated", json!({"sessionId":sid}));
         }
         Ok(())
     }

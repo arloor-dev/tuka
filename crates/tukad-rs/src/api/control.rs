@@ -2,14 +2,15 @@ use super::*;
 
 fn receipt(h: &Host, r: Receipt, status: StatusCode) -> Reply<Response> {
     let mut body = json!(r);
-    let ready =
-        !r.session_id.is_empty() && r.state != "deleted" && h.queue.session_ready(&r.session_id)?;
+    let ready = !r.session_id.is_empty()
+        && r.state != "deleted"
+        && h.runs.queue.session_ready(&r.session_id)?;
     body["sessionReady"] = json!(ready);
     // A short failure can predate the first stream subscription. Only attach
     // the explanation for this attempt, never one from a later submission.
     if matches!(r.state.as_str(), "blocked" | "error" | "needs_review")
         && !r.run_id.is_empty()
-        && let Some(mut error) = h.queue.lane(&r.session_id)?.last_run_error()
+        && let Some(mut error) = h.runs.queue.lane(&r.session_id)?.last_run_error()
         && error["runId"] == r.run_id
     {
         describe_error(&mut error, r.state == "needs_review");
@@ -29,7 +30,7 @@ fn command(v: Value, epoch: bool) -> Result<Command> {
 
 impl Caller {
     pub(super) fn run_queue(&self, h: &Host) -> Result<Queue> {
-        let q = h.queue.clone();
+        let q = h.runs.queue.clone();
         if let Some(lease) = &self.lease {
             if lease.cancel.is_cancelled() {
                 return Err(Error::Denied);
@@ -63,7 +64,7 @@ impl Host {
         let mut cmd = if legacy {
             let mut cmd = Command::fresh("legacy");
             if !sid.is_empty() {
-                cmd.history_epoch = self.queue.lane(&sid)?.epoch
+                cmd.history_epoch = self.runs.queue.lane(&sid)?.epoch
             }
             cmd
         } else {
@@ -114,10 +115,12 @@ impl Host {
         {
             return Err(Error::Input);
         }
-        if !legacy && let Some(receipt) = self.queue.replay_submission(&sid, &mut cmd, &input)? {
+        if !legacy
+            && let Some(receipt) = self.runs.queue.replay_submission(&sid, &mut cmd, &input)?
+        {
             return Ok(receipt);
         }
-        let channel = !sid.is_empty() && self.queue.channel_session(&sid)?;
+        let channel = !sid.is_empty() && self.runs.queue.channel_session(&sid)?;
         if channel
             && (input["mode"] == "plan" || message.split_whitespace().next() == Some("/plan"))
         {
@@ -203,7 +206,7 @@ pub(super) async fn submit(
     Extension(caller): Extension<Caller>,
     Json(input): Json<Value>,
 ) -> Reply<Response> {
-    if !h.queue.shared_runs() {
+    if !h.runs.queue.shared_runs() {
         return Err(Failure::disabled());
     }
     let r = h.admit(input, false, &caller).await?;
@@ -213,7 +216,7 @@ pub(super) async fn submit(
     receipt(&h, r, StatusCode::ACCEPTED)
 }
 pub(super) async fn operation(State(h): App, Path(op): Path<String>) -> Reply<Response> {
-    let r = h.queue.lookup(&op)?.ok_or_else(Failure::missing)?;
+    let r = h.runs.queue.lookup(&op)?.ok_or_else(Failure::missing)?;
     receipt(&h, r, StatusCode::OK)
 }
 pub(super) async fn pending(
@@ -221,7 +224,7 @@ pub(super) async fn pending(
     Extension(caller): Extension<Caller>,
 ) -> Reply<Response> {
     let mut out = vec![];
-    for lane in h.queue.uncreated()? {
+    for lane in h.runs.queue.uncreated()? {
         out.push(h.state(&lane, &caller)?)
     }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(out)).into_response())
@@ -239,7 +242,7 @@ pub(super) async fn snapshot(
     let payload = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
     let tag = format!(
         "\"{}:{}:{}:{:.16}\"",
-        h.boot,
+        h.runs.shared.boot,
         lane.epoch,
         lane.revision,
         format!("{:x}", Sha256::digest(&payload))
@@ -280,7 +283,7 @@ fn apply(host: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Reply {
     let rec = caller.run_queue(host)?.act(sid, cmd)?;
     if !rec.session_id.is_empty() {
         if rec.state == "stopping" {
-            host.slot(&rec.session_id)?.cancel(&rec.run_id)?
+            host.runs.slot(&rec.session_id)?.cancel(&rec.run_id)?
         }
         host.kick(&rec.session_id)?;
     }
@@ -293,7 +296,7 @@ pub(super) async fn action(
     Json(value): Json<Value>,
 ) -> Reply<Response> {
     let cmd = command(value, true)?;
-    if !h.queue.shared_runs()
+    if !h.runs.queue.shared_runs()
         && !matches!(
             cmd.action.as_str(),
             "remove" | "stop" | "resolve_review" | "cancel_operation"
@@ -329,7 +332,7 @@ pub(super) async fn steer(
         return Err(Failure(StatusCode::BAD_REQUEST, "invalid_work_command"));
     }
     if targeted {
-        if !h.queue.shared_runs() {
+        if !h.runs.queue.shared_runs() {
             return Err(Error::Input.into());
         }
         if cmd.target_run_id.is_empty() || cmd.operation_id.is_empty() {
@@ -370,10 +373,10 @@ pub(super) async fn cancel(
     body: axum::body::Bytes,
 ) -> Reply<Response> {
     if body.is_empty() {
-        let lane = match h.queue.lane(&sid) {
+        let lane = match h.runs.queue.lane(&sid) {
             Ok(lane) => lane,
             Err(Error::Input) => {
-                h.slot(&sid)?;
+                h.runs.slot(&sid)?;
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             Err(e) => return Err(e.into()),
@@ -398,7 +401,7 @@ pub(super) async fn cancel(
         true,
     )?;
     if !cmd.target_question_id.is_empty() {
-        if !h.queue.shared_runs() {
+        if !h.runs.queue.shared_runs() {
             return Err(Failure::disabled());
         }
         cmd.action = "cancel_question".into();
@@ -408,7 +411,7 @@ pub(super) async fn cancel(
     Ok(apply(&h, &caller, &sid, cmd)?.into_response())
 }
 async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Reply<Response> {
-    let slot = h.slot(sid)?;
+    let slot = h.runs.slot(sid)?;
     let cancelling = cmd.action == "cancel_question";
     let (receipt, first) = caller.run_queue(h)?.reserve(sid, cmd.clone())?;
     if !first {
@@ -431,13 +434,13 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
         // The reservation is already durable. Disconnecting while we wait
         // for the worker must not strand a question in the stopping phase.
         let host = h.clone();
-        let task = h.workers.spawn(async move {
+        let task = h.runs.shared.workers.spawn(async move {
             let _gate = slot.gate.lock().await;
             let sid = &receipt.session_id;
             let result = host.session(sid).and_then(|mut session| {
                 host.cancel_waiting(&slot, &mut session, &cmd.target_question_id)
             });
-            let settled = host.queue.settle(&receipt, result.is_ok())?;
+            let settled = host.runs.queue.settle(&receipt, result.is_ok())?;
             host.kick(sid)?;
             result.map(|()| settled)
         });
@@ -445,7 +448,7 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
         return Ok(Json(json!(receipt)).into_response());
     }
     let delivered = (|| -> Result<_> {
-        let lane = h.queue.lane(sid)?;
+        let lane = h.runs.queue.lane(sid)?;
         let active = lane
             .active
             .as_ref()
@@ -481,10 +484,11 @@ async fn target(h: &Arc<Host>, caller: &Caller, sid: &str, cmd: Command) -> Repl
         profile
             .steering
             .enqueue_with_notice(&active.run, text, media, |msg| {
-                h.publish("run_steered", json!({"sessionId":sid,"steer":msg}));
+                h.runs
+                    .publish("run_steered", json!({"sessionId":sid,"steer":msg}));
             })
     })();
-    let receipt = h.queue.settle(&receipt, delivered.is_ok())?;
+    let receipt = h.runs.queue.settle(&receipt, delivered.is_ok())?;
     h.kick(sid)?;
     let steer = delivered?;
     if cmd.action == "steer" {

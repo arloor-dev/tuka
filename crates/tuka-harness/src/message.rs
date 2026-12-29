@@ -184,7 +184,12 @@ impl Message {
     pub fn for_model(&self, provider: &str) -> Result<Self> {
         self.validate()?;
         let mut copy = self.clone();
-        copy.blocks.retain_mut(|b| {
+        copy.filter_for_model(provider);
+        Ok(copy)
+    }
+
+    fn filter_for_model(&mut self, provider: &str) {
+        self.blocks.retain_mut(|b| {
             b.citations.clear();
             if b.replay.as_ref().is_some_and(|r| r.provider != provider) {
                 b.replay = None
@@ -195,18 +200,61 @@ impl Message {
             }
             b.replay.is_some() || !matches!(b.content, Content::Private)
         });
-        Ok(copy)
     }
 }
 
+/// Missing and null arguments denote an empty input. Preserve malformed
+/// non-null values so each adapter can enforce its own signature checks.
+pub fn args_or_empty(args: Option<&serde_json::Value>) -> serde_json::Value {
+    args.filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    Standard,
+    RequireSignedCalls,
+}
+
+impl ReplayPolicy {
+    pub fn for_signed_calls(required: bool) -> Self {
+        if required {
+            Self::RequireSignedCalls
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// Retain the original public entry point for existing users of the library.
+pub fn replay(history: &[Message], provider: &str, signed: bool) -> Result<Vec<Message>> {
+    replay_with_policy(history, provider, ReplayPolicy::for_signed_calls(signed))
+}
+
 /// Align synchronous tool batches without changing valid multi-message
-/// boundaries. A later call may reuse a closed ID. An orphaned Gemini
-/// response becomes labelled data, never an invented unsigned call.
-pub fn replay(history: &[Message], provider: &str, native_gemini: bool) -> Result<Vec<Message>> {
-    let view = history
-        .iter()
-        .map(|m| m.for_model(provider))
-        .collect::<Result<Vec<_>>>()?;
+/// boundaries. A later call may reuse a closed ID. If calls need signatures,
+/// an orphaned response becomes labelled data instead of an invented call.
+pub fn replay_with_policy(
+    history: &[Message],
+    provider: &str,
+    policy: ReplayPolicy,
+) -> Result<Vec<Message>> {
+    replay_owned(history.to_vec(), provider, policy)
+}
+
+/// Filter a temporary projection in place. The journal still owns pristine
+/// messages, including citations and replay blocks for other connections.
+pub fn replay_owned(
+    mut view: Vec<Message>,
+    provider: &str,
+    policy: ReplayPolicy,
+) -> Result<Vec<Message>> {
+    let signed = policy == ReplayPolicy::RequireSignedCalls;
+    for message in &mut view {
+        message.validate()?;
+        message.filter_for_model(provider);
+    }
     use history::{Kind, Receipt, Token};
     let mut tokens = Vec::new();
     for (message, m) in view.iter().enumerate() {
@@ -226,7 +274,12 @@ pub fn replay(history: &[Message], provider: &str, native_gemini: bool) -> Resul
             });
         }
     }
-    let edits = history::align(&tokens, native_gemini);
+    let edits = history::align(&tokens, signed);
+    if edits.iter().all(|edit| *edit == history::Edit::default()) {
+        // Redacting the last private block may leave an empty message.
+        view.retain(|m| !m.blocks.is_empty());
+        return Ok(view);
+    }
     let mut removed = std::collections::HashSet::new();
     let mut before = vec![Vec::new(); view.len()];
     let mut after = vec![Vec::new(); view.len()];
@@ -240,7 +293,7 @@ pub fn replay(history: &[Message], provider: &str, native_gemini: bool) -> Resul
             let Content::Result(o) = &view[i].blocks[pos].content else {
                 return Err(Error::Malformed);
             };
-            let block = if native_gemini {
+            let block = if signed {
                 Content::HistoricalResult(o.clone())
             } else {
                 Content::Call(Call {
@@ -277,11 +330,7 @@ pub fn replay(history: &[Message], provider: &str, native_gemini: bool) -> Resul
     for (i, mut m) in view.into_iter().enumerate() {
         if !before[i].is_empty() {
             out.push(Message {
-                role: if native_gemini {
-                    Role::User
-                } else {
-                    Role::Assistant
-                },
+                role: if signed { Role::User } else { Role::Assistant },
                 blocks: std::mem::take(&mut before[i]),
             })
         }

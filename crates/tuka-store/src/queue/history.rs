@@ -131,7 +131,7 @@ impl Queue {
             if n != 1 {
                 return Err(Error::Conflict);
             }
-            if self.store.files.is_some() && tasks.name == "coding-tasks.v1" {
+            if self.store.files.is_some() && tasks.name == crate::task_contract::DOCUMENT {
                 crate::desktop::tasks::sync(tx, id, &tasks.retained)?;
             }
             for child in tasks.children {

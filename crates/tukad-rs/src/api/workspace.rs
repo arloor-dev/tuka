@@ -63,7 +63,7 @@ impl Host {
     fn sources(&self, q: &Selection) -> Reply<Sources> {
         if !q.session_id.is_empty() {
             self.lookup_lane(&q.session_id)?;
-            if let Some(binding) = self.queue.workspace(&q.session_id)? {
+            if let Some(binding) = self.runs.queue.workspace(&q.session_id)? {
                 if !q.project_id.is_empty() && q.project_id != binding.project {
                     return Err(Error::Conflict.into());
                 }
@@ -74,6 +74,7 @@ impl Host {
             }
         } else if !q.project_id.is_empty() {
             let p = self
+                .runs
                 .queue
                 .project(&q.project_id)?
                 .ok_or_else(Failure::missing)?;
@@ -88,7 +89,7 @@ impl Host {
         bound_sid: &str,
         connection: &str,
     ) -> Result<Value> {
-        let mut summary = if let Some(binding) = self.queue.workspace(bound_sid)? {
+        let mut summary = if let Some(binding) = self.runs.queue.workspace(bound_sid)? {
             let mut summary = view::summary(session, connection, &binding.roots);
             summary["projectId"] = json!(binding.project);
             summary
@@ -97,8 +98,8 @@ impl Host {
         };
         // A subagent shares the workspace only. Its own identity and activity
         // must not be replaced by the parent's sidebar record.
-        if session.scope() == &self.queue.scope(bound_sid) {
-            let item = self.queue.listing(bound_sid)?;
+        if session.scope() == &self.runs.queue.scope(bound_sid) {
+            let item = self.runs.queue.listing(bound_sid)?;
             summary["title"] = json!(item.title);
             summary["updatedAt"] = json!(view::stamp(item.position.updated_ms));
             summary["pinned"] = json!(item.position.pinned);
@@ -115,7 +116,7 @@ impl Host {
 
 async fn projects(State(h): App) -> Reply {
     Ok(Json(
-        json!({"projects":h.queue.projects()?.into_iter().map(item).collect::<Vec<_>>()}),
+        json!({"projects":h.runs.queue.projects()?.into_iter().map(item).collect::<Vec<_>>()}),
     ))
 }
 #[derive(Deserialize)]
@@ -130,12 +131,12 @@ fn save(h: &Host, id: Option<&str>, input: ProjectInput) -> Reply {
         return Err(Error::Denied.into());
     }
     if let Some(id) = id
-        && h.queue.project(id)?.is_none()
+        && h.runs.queue.project(id)?.is_none()
     {
         return Err(Failure::missing());
     }
     let selected = h.live_local().sources.project(&input.roots)?;
-    let p = h.queue.save_project(id, &input.name, selected.roots)?;
+    let p = h.runs.queue.save_project(id, &input.name, selected.roots)?;
     Ok(Json(json!({"project":item(p)})))
 }
 async fn update(State(h): App, Path(id): Path<String>, Json(input): Json<ProjectInput>) -> Reply {
@@ -148,7 +149,7 @@ async fn delete(State(h): App, Path(id): Path<String>) -> Reply {
     if !h.local.managed && !h.headless() {
         return Err(Error::Denied.into());
     }
-    if !h.queue.delete_project(&id)? {
+    if !h.runs.queue.delete_project(&id)? {
         return Err(Failure::missing());
     }
     Ok(Json(json!({"deleted":true})))
@@ -159,7 +160,8 @@ async fn context(State(h): App, Query(q): Query<Selection>) -> Reply {
     let frozen = if q.session_id.is_empty() {
         None
     } else {
-        h.slot(&q.session_id)?
+        h.runs
+            .slot(&q.session_id)?
             .current()?
             .map(|a| a.snapshot.context())
     };
@@ -214,6 +216,7 @@ async fn file(
     if let Some(shot) = &evidence {
         if q.session_id.is_empty() {
             let scope = h
+                .runs
                 .queue
                 .sessions()?
                 .into_iter()
@@ -226,7 +229,7 @@ async fn file(
             if job.tool != shot.device.parent() {
                 return Err(Failure::missing());
             }
-        } else if !shot.belongs_to(&h.queue.scope(&q.session_id)) {
+        } else if !shot.belongs_to(&h.runs.queue.scope(&q.session_id)) {
             return Err(Failure::missing());
         }
     }

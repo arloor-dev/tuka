@@ -59,7 +59,7 @@ pub(super) async fn list(State(h): App, RawQuery(raw): RawQuery, Query(q): Query
     } else {
         Some(decode(q.cursor.trim())?)
     };
-    let mut page = h.queue.list(catalog::Query {
+    let mut page = h.runs.queue.list(catalog::Query {
         project_id: q.project_id,
         legacy,
         title: q.q,
@@ -106,8 +106,8 @@ pub(super) async fn rename(
     Json(input): Json<Rename>,
 ) -> Reply {
     h.lookup_lane(&sid)?;
-    let title = h.queue.rename(&sid, &input.title)?;
-    h.publish(
+    let title = h.runs.queue.rename(&sid, &input.title)?;
+    h.runs.publish(
         "session_title_updated",
         json!({"sessionId":sid,"title":title}),
     );
@@ -128,7 +128,7 @@ pub(super) async fn navigate(
     Json(input): Json<Patch>,
 ) -> Reply<StatusCode> {
     h.lookup_lane(&sid)?;
-    let changed = h.queue.navigate(
+    let changed = h.runs.queue.navigate(
         &sid,
         Navigation {
             pinned: input.pinned,
@@ -139,8 +139,8 @@ pub(super) async fn navigate(
     )?;
     // Refresh only lists. Reloading history would send readThrough again.
     if changed {
-        let parent = h.queue.inherited(&sid)?.map(|f| f.parent_session_id);
-        h.publish(
+        let parent = h.runs.queue.inherited(&sid)?.map(|f| f.parent_session_id);
+        h.runs.publish(
             "session_navigation_updated",
             json!({"sessionId":sid,"parentSessionId":parent}),
         );
@@ -154,11 +154,14 @@ pub(super) async fn export(
     Query(filter): Query<sessions::Filter>,
 ) -> Reply<Response> {
     h.lookup_lane(&sid)?;
-    let mut md = format!("# {}\n\n", h.queue.title(&sid)?);
+    let mut md = format!("# {}\n\n", h.runs.queue.title(&sid)?);
     let skip = if filter.include_inherited == 1 {
         0
     } else {
-        h.queue.inherited(&sid)?.map_or(0, |fork| fork.boundary)
+        h.runs
+            .queue
+            .inherited(&sid)?
+            .map_or(0, |fork| fork.boundary)
     };
     for event in h
         .session(&sid)?

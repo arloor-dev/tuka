@@ -17,10 +17,15 @@
 
 ## 数据与执行边界
 
+[问题工具](../crates/tuka-tools/src/questions.rs)注册为 `InteractiveFirst`。[ToolBatch](../crates/tuka-runtime/src/agent/batch.rs) 只把首个此类调用提前，其余调用保持相对顺序。只有实际返回 `Outcome::Question` 才形成待答项。回执按原序提交，遇到缺口时保留连续的已知前缀。
+
+[BatchFacts](../crates/tuka-runtime/src/session/recovery.rs) 先处理缺失或中断的调用，再处理已返回的问题，之后才判断结束或继续生成。模型事件已写入、工具回执还未写入时，重启需要核实效果。运行中的临时状态由 Engine 驱动，队列不会提前把它发布成人工核对请求。
+
 - [持久队列](../crates/tuka-store/src/queue.rs)：题目、答复和原渠道路由；渠道消息收据；按原事件/会话删除联动清理。答复提交与首次渠道消息收据在同一事务。只保存微信账号/peer 引用，不复制微信凭据。
+- [队列转换](../crates/tuka-store/src/queue/transition.rs)在核实写入的原事务内，根据同一会话、运行、前驱修订号和目标事件判断是否还有问题。提前答复在结算前只作暂存，只有 `Resolved` 进入有效历史。
 - [Session::record_question](../crates/tuka-runtime/src/session.rs)：只在 `Recovery::Waiting` 时追加 `Change::Question`，保存本批待答调用 ID。答复通过 `Change::Resolved` 关联问题，历史投影将答案合并回原工具批次。只凭工具调用 ID 不足以去重，后续轮次可以复用它。
 - [Host::recover_questions](../crates/tukad-rs/src/worker.rs)：重启后按会话取得执行权，复核运行、问题锚点和调用，再领取已持久化的答案或完成取消。等待用户期间不占执行名额。[人工核对入口](../crates/tukad-rs/src/api/recovery.rs)与普通答题分开，答题不能消除其他工具的未知副作用。
-- [桌面兼容层](../crates/tuka-store/src/legacy/interchange/desktop.rs)仍读写 `tuka_hitl_questions` 和 `adk_request_confirmation`。这个名字属于旧数据格式，不表示运行时调用 Google ADK。已确认的工具结果不能重复执行，缺少安全恢复依据时转人工核对。
+- [桌面兼容层](../crates/tuka-store/src/legacy/interchange/desktop.rs)和[旧等待恢复](../crates/tuka-store/src/legacy/handoff.rs)共同处理 `tuka_hitl_questions` 和 `adk_request_confirmation`。这个名字属于旧数据格式，不表示运行时调用 Google ADK。已确认的工具结果不能重复执行，缺少安全恢复依据时转人工核对。
 - `dismissed` 表示“跳过并继续”。共享队列的 `cancel_question` 使用当前 `targetQuestionId`，也可带 `targetRunId`。服务端先持久化停止意图，并行工具仍运行时先中止该轮，已停在问题上时直接关闭断点。取消无需再次请求模型。普通服务重启保留等待状态。
 - 前台命令只有在进程已回收且输出已读完时才能确认为已停止。已经产生的工具副作用可能保留，结果不明时仍须人工核对。
 - 同批工具结果不明时，服务端用 `user_question_resolved(status=needs_review)` 撤回尚未回答的提前提问。停止请求保留 `needs_review` 回执。本机所有者通过 `/recovery` 检查并通过 `/review` 补交已验证的结果后，若仍需答题，客户端按新的 `requestId` 处理。原消息的回执继续跟踪同一轮执行。

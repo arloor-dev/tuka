@@ -141,7 +141,7 @@ impl Host {
             .clone()
     }
     pub(crate) fn connection_name(&self, sid: &str) -> Result<String> {
-        let saved = self.queue.session_model(sid)?;
+        let saved = self.runs.queue.session_model(sid)?;
         Ok(if saved.connection.is_empty() {
             self.profiles().default.clone()
         } else {
@@ -149,8 +149,10 @@ impl Host {
         })
     }
     pub(crate) fn selected(&self, sid: &str) -> Result<Selection> {
-        let saved = self.queue.session_model(sid)?;
-        let profiles = self.profiles();
+        self.selected_from(sid, &self.profiles())
+    }
+    pub(super) fn selected_from(&self, sid: &str, profiles: &Profiles) -> Result<Selection> {
+        let saved = self.runs.queue.session_model(sid)?;
         let mut selected = profiles.choose(&saved.connection, &saved.model, &saved.thinking)?;
         if let Some(m) = profiles.settings.as_ref().and_then(|s| s.mcp.as_ref()) {
             selected.local.mcp = m.manager()

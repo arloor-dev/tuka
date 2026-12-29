@@ -7,6 +7,7 @@ pub mod desktop;
 pub mod legacy;
 pub mod queue;
 mod readers;
+pub mod task_contract;
 pub use db::Key;
 pub mod media;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -332,18 +333,10 @@ impl Documents for Store {
         let Some(id) = scope_id(&conn, scope)? else {
             return Ok(None);
         };
-        // Read a frozen value in place. In particular, never scan today's rules
-        // to reconstruct a still-valid workspace prompt after a handoff.
-        if self.files.is_some() && matches!(key, "calendar.saved" | "workspace.saved") {
-            let path = if key == "calendar.saved" {
-                "$._tukeCalendarContextV1"
-            } else {
-                "$._tukeWorkspaceContextV1"
-            };
-            return conn.query_row("SELECT CAST(json_extract(state,?1) AS BLOB) FROM sessions WHERE app_name=?2 AND user_id=?3 AND id=?4
-                AND json_type(state,?1)='text' AND length(json_extract(state,?1))>0
-                AND EXISTS(SELECT 1 FROM tuka_history WHERE scope=?5 AND imported>0)",params![path,scope.app,scope.user,scope.session,id],
-                |r|Ok(Document{revision:1,body:r.get(0)?})).optional().map_err(database);
+        if self.files.is_some()
+            && let Some(context) = legacy::FrozenContext::for_key(key)
+        {
+            return context.read(&conn, scope, id);
         }
         conn.query_row(
             "SELECT revision,body FROM documents WHERE scope=? AND name=?",
@@ -370,7 +363,7 @@ impl Documents for Store {
                 tx.execute("UPDATE documents SET revision=revision+1,body=? WHERE scope=? AND name=? AND revision=?",params![body,id,key,expected])
             }.map_err(database)?;
             if n!=1{return Err(Error::Conflict)}
-            if self.files.is_some()&&key=="coding-tasks.v1" { desktop::tasks::sync(tx,id,body)?; }
+            if self.files.is_some()&&key==crate::task_contract::DOCUMENT { desktop::tasks::sync(tx,id,body)?; }
             Ok(expected+1)
         })
     }

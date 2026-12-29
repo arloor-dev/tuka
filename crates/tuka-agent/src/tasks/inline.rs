@@ -5,10 +5,7 @@ use super::*;
 pub(super) struct Registration<'a>(&'a TaskBook, TaskId);
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        if let Ok(mut b) = self.0.book.lock() {
-            b.inline.remove(&self.1);
-        }
-        self.0.changed.send_modify(|n| *n = n.wrapping_add(1));
+        self.0.remove_inline(&self.1);
     }
 }
 
@@ -24,7 +21,7 @@ impl Tasks {
         {
             return Err(Error::Denied);
         }
-        let logs = CommandLogs::default().with_updates(self.shared.changed.clone());
+        let logs = CommandLogs::default().with_updates(self.shared.updates());
         let id = TaskId(uuid::Uuid::new_v4().to_string());
         let (command, working_directory, timeout) = job.description();
         let view = View {
@@ -50,19 +47,7 @@ impl Tasks {
             stdout_bytes: 0,
             stderr_bytes: 0,
         };
-        {
-            let mut b = self.shared.book.lock().map_err(|_| Error::Storage)?;
-            if b.closed
-                || b.unavailable
-                || b.inline.values().any(|(v, _)| {
-                    v.invocation_id == view.invocation_id && v.call_id == view.call_id
-                })
-            {
-                return Err(Error::Conflict);
-            }
-            b.inline.insert(id.clone(), (view, logs.clone()));
-        }
-        self.shared.changed.send_modify(|n| *n = n.wrapping_add(1));
+        self.shared.insert_inline(view, logs.clone())?;
         Ok((Registration(&self.shared, id), logs))
     }
 }

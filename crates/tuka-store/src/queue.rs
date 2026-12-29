@@ -12,6 +12,7 @@ pub mod projects;
 mod receipts;
 pub(super) mod saved;
 pub mod schedules;
+mod transition;
 use crate::{Store, database, ensure, scope_id};
 pub use fork::{Fork, SideChat};
 pub use history::{HistoryEdit, Retirement, RollbackStop};
@@ -613,19 +614,12 @@ pub(super) fn committed(tx: &Transaction<'_>, id: i64, entry: &Entry) -> Result<
         let previous: Entry = serde_json::from_slice(&previous).map_err(|_| Error::Storage)?;
         lane.last_error = None;
         lane.early = None;
-        lane.pause = if lane.pending() == 0 {
-            String::new()
-        } else {
-            "manual".into()
-        };
-        lane.gate = "ready".into();
-        if matches!(&previous.change, Change::Results{outcomes,..} if outcomes.contains(&tuka_runtime::Outcome::Question))
-        {
-            lane.gate = "waiting_for_user".into();
-            lane.waiting = Some(Wait {
-                flight: Flight::resuming(tx, id, entry.run.clone())?,
-                target: entry.id.0.clone(),
-            });
+        lane.reviewed();
+        if previous.has_deferred_question_after_review() {
+            lane.park(
+                Flight::resuming(tx, id, entry.run.clone())?,
+                entry.id.0.clone(),
+            );
         }
         return save(tx, id, &mut lane);
     }
@@ -645,11 +639,10 @@ pub(super) fn committed(tx: &Transaction<'_>, id: i64, entry: &Entry) -> Result<
         {
             return Err(Error::Conflict);
         }
-        let wait = lane.waiting.take().ok_or(Error::Conflict)?;
+        let flight = lane.take_wait()?;
         let s = &entry.scope;
-        finish_item(tx, s, &wait.flight.submission_id(tx, s)?, "cancelled")?;
+        finish_item(tx, s, &flight.submission_id(tx, s)?, "cancelled")?;
         lane.early = None;
-        lane.gate = "ready".into();
         lane.mark_cancelled(tx, s, &entry.run)?;
         lane.last_finish = now_ms().max(lane.last_finish + 1);
         return save(tx, id, &mut lane);
@@ -967,12 +960,11 @@ impl Queue {
         route: Option<&channels::Route>,
     ) -> Result<Flight> {
         self.update_in(sid, |tx, lane| {
-            if let Some(route) = route {
-                if !lane.waiting_channel().is_some_and(|r| r.matches(route))
-                    || !self.reserve_channel_message(tx, route)?
-                {
-                    return Err(Error::Denied);
-                }
+            if let Some(route) = route
+                && (!lane.waiting_channel().is_some_and(|r| r.matches(route))
+                    || !self.reserve_channel_message(tx, route)?)
+            {
+                return Err(Error::Denied);
             }
             if lane.gate != "waiting_for_user"
                 || lane.question() != Some(target)
@@ -981,11 +973,10 @@ impl Queue {
             {
                 return Err(Error::Conflict);
             }
-            let mut active = lane.waiting.take().ok_or(Error::Conflict)?.flight;
+            let mut active = lane.take_wait()?;
             active.kind = "resume".into();
             active.phase = "running".into();
             lane.active = Some(active.clone());
-            lane.gate = "ready".into();
             Ok(active)
         })
     }
@@ -1017,18 +1008,13 @@ impl Queue {
             lane.last_error_detail = None;
             match recovery {
                 Recovery::Waiting(p) if &p.cursor.run == run => {
-                    lane.gate = "waiting_for_user".into();
-                    lane.waiting = Some(Wait {
-                        flight: active,
-                        target: p.cursor.target.0.clone(),
-                    });
+                    lane.park(active, p.cursor.target.0.clone());
                 }
                 Recovery::Review(_) => {
                     if active.phase == "stopping" {
                         lane.settle_stop_receipts(tx, session.scope(), run, "needs_review")?;
                     }
-                    lane.gate = "needs_review".into();
-                    lane.pause = "needs_review".into();
+                    lane.require_review("needs_review");
                     lane.last_error = Some((run.clone(), "interrupted".into()));
                 }
                 _ if active.phase == "stopping" || *stop == Stop::Failed(Error::Cancelled) => {
@@ -1084,13 +1070,7 @@ impl Queue {
                 };
                 finish_item(tx, session.scope(), &item_id, state)?;
             }
-            if !lane.early.as_ref().is_some_and(|q| {
-                q.answer.is_some()
-                    && (lane.question() == Some(&q.request) || lane.gate == "needs_review")
-                    && q.run == *run
-            }) {
-                lane.early = None;
-            }
+            lane.retain_early_answer(run);
             if scheduled && lane.waiting.is_none() {
                 let (status, err) = match stop {
                     Stop::Complete if lane.last_error.is_none() => ("success", String::new()),
@@ -1201,11 +1181,7 @@ impl Queue {
                 }
                 match session.recovery()? {
                     Recovery::Waiting(p) if p.cursor.run == a.run => {
-                        lane.gate = "waiting_for_user".into();
-                        lane.waiting = Some(Wait {
-                            flight: a,
-                            target: p.cursor.target.0.clone(),
-                        });
+                        lane.park(a,p.cursor.target.0.clone());
                     }
                     Recovery::Ready | Recovery::Generate(_) | Recovery::Complete
                         if a.phase == "stopping" && !unknown => {
@@ -1238,8 +1214,7 @@ impl Queue {
                             )?;
                         }
                         let state = if matches!(recovery, Recovery::Review(_)) {
-                            lane.gate = "needs_review".into();
-                            lane.pause = "needs_review".into();
+                            lane.require_review("needs_review");
                             "needs_review"
                         } else {
                             "error"

@@ -42,7 +42,7 @@ pub(super) async fn detail(
     let before = q.before.unwrap_or(usize::MAX);
     let mut page = VecDeque::new();
     let mut total = 0usize;
-    let fork = h.queue.inherited(&sid)?;
+    let fork = h.runs.queue.inherited(&sid)?;
     let skip = if q.include_inherited == 1 {
         0
     } else {
@@ -79,7 +79,7 @@ pub(super) async fn detail(
             })
         }) {
             if profile.is_none() {
-                let slot = h.slot(&sid)?;
+                let slot = h.runs.slot(&sid)?;
                 profile = Some((
                     h.session_work(&slot, &sid, Some(&session))?,
                     h.task_book(&slot, session.scope())?,
@@ -109,7 +109,7 @@ pub(super) async fn detail(
         body["imageDimensions"] = dims
     }
     body["events"] = Value::Array(events);
-    let choice = h.queue.session_model(&sid)?;
+    let choice = h.runs.queue.session_model(&sid)?;
     if !choice.model.is_empty() {
         let profiles = h.profiles();
         // A retired model or thinking level must not make saved chats unreadable.
@@ -150,7 +150,7 @@ pub(super) async fn detail(
         body["lastRunError"] = error
     }
     if let Some(active) = &lane.active {
-        let slot = h.slot(&sid)?;
+        let slot = h.runs.slot(&sid)?;
         body["earlyToolResults"] = json!(slot.tape.early_tools(&active.run)?);
         if let Some(p) = slot.current()? {
             body["pendingSteers"] = json!(p.steering.pending()?)
@@ -161,8 +161,8 @@ pub(super) async fn detail(
 pub(super) async fn questions(State(h): App, Query(q): Query<Filter>) -> Reply {
     let mut items = vec![];
     let mut running = vec![];
-    for scope in h.queue.sessions()? {
-        let lane = h.queue.lane(&scope.session)?;
+    for scope in h.runs.queue.sessions()? {
+        let lane = h.runs.queue.lane(&scope.session)?;
         if let Some(question) = h.current_question(&lane)? {
             items.push(question)
         }
@@ -190,7 +190,7 @@ pub(super) async fn compact(
     body: axum::body::Bytes,
 ) -> Reply<Response> {
     let lane = h.lookup_lane(&sid)?;
-    let cmd = if body.is_empty() || !h.queue.shared_runs() {
+    let cmd = if body.is_empty() || !h.runs.queue.shared_runs() {
         let mut cmd = Command::fresh("manual_compaction");
         cmd.history_epoch = lane.epoch;
         cmd
@@ -223,7 +223,10 @@ impl Host {
         // While sibling tools are still running, every update can wake the
         // stream. The durable early card already has its complete payload.
         if let Some(q) = &lane.early {
-            return Ok(view::early_question(&self.queue.scope(&lane.session), q));
+            return Ok(view::early_question(
+                &self.runs.queue.scope(&lane.session),
+                q,
+            ));
         }
         Ok(view::pending_question(&self.session(&lane.session)?, lane))
     }
@@ -236,8 +239,8 @@ impl Host {
     /// Output polling only needs the task document, even for a cold session.
     pub(super) fn session_tasks(&self, sid: &str) -> Reply<Arc<TaskBook>> {
         self.lookup_lane(sid)?;
-        let slot = self.slot(sid)?;
-        Ok(self.task_book(&slot, &self.queue.scope(sid))?)
+        let slot = self.runs.slot(sid)?;
+        Ok(self.task_book(&slot, &self.runs.queue.scope(sid))?)
     }
     fn session_work(&self, slot: &Slot, sid: &str, loaded: Option<&Session>) -> Result<Arc<Work>> {
         if let Some(p) = slot.current()? {
@@ -307,7 +310,7 @@ pub(super) async fn child(State(h): App, Path((sid, id)): Path<(String, String)>
     let scope = Scope {
         app: agent.into(),
         agent: agent.into(),
-        user: h.queue.scope(&sid).user,
+        user: h.runs.queue.scope(&sid).user,
         session: id,
     };
     let session = Session::open(scope, h.store.clone())?;
@@ -335,7 +338,7 @@ pub(super) async fn child(State(h): App, Path((sid, id)): Path<(String, String)>
         "status":job.status,"stopReason":job.stop_reason,"subagentAppName":agent});
     if let Some(meta) = h
         .store
-        .child_info(&h.queue.scope(&sid), &session.scope().session)?
+        .child_info(&h.runs.queue.scope(&sid), &session.scope().session)?
     {
         if let Some(task) = meta["task"].as_str() {
             summary["title"] = json!(task)
@@ -356,7 +359,7 @@ pub(super) async fn child(State(h): App, Path((sid, id)): Path<(String, String)>
 }
 pub(super) async fn work(State(h): App, Path(sid): Path<String>) -> Reply {
     h.lookup_lane(&sid)?;
-    let slot = h.slot(&sid)?;
+    let slot = h.runs.slot(&sid)?;
     let work = h.session_work(&slot, &sid, None)?;
     Ok(Json(
         json!({"sessionId":sid,"artifacts":work.plans()?,"todos":work.todos()?}),
@@ -378,7 +381,7 @@ pub(super) async fn restore(
         return Err(Error::Denied.into());
     }
     h.lookup_lane(&sid)?;
-    let slot = h.slot(&sid)?;
+    let slot = h.runs.slot(&sid)?;
     let _gate = slot
         .control_gate()
         .await

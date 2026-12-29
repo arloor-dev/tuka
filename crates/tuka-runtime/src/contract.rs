@@ -89,15 +89,6 @@ impl Error {
         }
     }
 }
-/// Go GenAI omits empty maps. Keep all non-null values intact so that
-/// malformed or mismatched signed calls still fail validation.
-pub fn gemini_args(call: &Value) -> Value {
-    call.get("args")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}))
-}
-
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -137,6 +128,11 @@ pub struct Route {
     pub provider: String,
     pub model: String,
     pub signed_parts: bool,
+}
+impl Route {
+    pub fn replay_policy(&self) -> crate::message::ReplayPolicy {
+        crate::message::ReplayPolicy::for_signed_calls(self.signed_parts)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

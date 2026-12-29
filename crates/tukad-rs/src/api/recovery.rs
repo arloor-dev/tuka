@@ -3,7 +3,7 @@ use tuka_agent::review::{self, Settlement};
 use tuka_runtime::Cursor;
 
 pub(super) async fn status(State(h): App, Path(sid): Path<String>) -> Reply {
-    let slot = h.slot(&sid)?;
+    let slot = h.runs.slot(&sid)?;
     let _guard = slot.control_gate().await?;
     let lane = h.lookup_lane(&sid)?;
     if lane.running() {
@@ -33,7 +33,7 @@ pub(super) async fn review(
     if !h.local.managed {
         return Err(Error::Denied.into());
     }
-    let slot = h.slot(&sid)?;
+    let slot = h.runs.slot(&sid)?;
     let _guard = slot.control_gate().await?;
     let lane = h.lookup_lane(&sid)?;
     if lane.epoch != input.history_epoch || lane.running() || lane.gate != "needs_review" {
@@ -41,14 +41,14 @@ pub(super) async fn review(
     }
     let mut session = h.session(&sid)?;
     let mut v = input.settlement.commit(&mut session)?;
-    let lane = h.queue.lane(&sid)?;
+    let lane = h.runs.queue.lane(&sid)?;
     v["historyEpoch"] = json!(lane.epoch);
     v["revision"] = json!(lane.revision);
-    h.changed(&lane);
+    h.runs.changed(&lane);
     if let Some(q) = view::question(&session) {
-        worker::publish_question(&h.queue, &h.updates, &slot.tape, q);
+        run::events::publish_question(&h.runs.queue, &h.runs.updates, &slot.tape, q);
     }
-    h.publish("session_updated", json!({"sessionId":sid}));
+    h.runs.publish("session_updated", json!({"sessionId":sid}));
     Ok(Json(v))
 }
 

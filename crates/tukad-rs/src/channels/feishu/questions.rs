@@ -154,7 +154,7 @@ impl Prompt {
         body: &str,
     ) -> Result<()> {
         let dest = destination(&self.request);
-        host.queue.delivery(run, &dest, 0, None)?;
+        host.runs.queue.delivery(run, &dest, 0, None)?;
         let receipt = match card.replace(self.card(route, sid, body)).await {
             Ok(receipt) => serde_json::to_string(&receipt).map_err(|_| Error::Storage)?,
             Err(e) => {
@@ -162,7 +162,7 @@ impl Prompt {
                 "null".into()
             }
         };
-        host.queue.delivery(run, &dest, 0, Some(&receipt))
+        host.runs.queue.delivery(run, &dest, 0, Some(&receipt))
     }
 }
 
@@ -253,10 +253,10 @@ impl Host {
         let sid = field(&action["value"], "session_id");
         let request = field(&action["value"], "request_id");
         let stale = || toast("warning", STALE);
-        if sid.is_empty() || request.is_empty() || self.queue.channel_seen(route)? {
+        if sid.is_empty() || request.is_empty() || self.runs.queue.channel_seen(route)? {
             return Ok(stale());
         }
-        let lane = match self.queue.lane(sid) {
+        let lane = match self.runs.queue.lane(sid) {
             Ok(lane)
                 if lane.question() == Some(request) && lane.pending_question() == Some(request) =>
             {
@@ -268,7 +268,7 @@ impl Host {
         if !lane.waiting_channel().is_some_and(|r| r.matches(route)) {
             return Ok(toast("warning", "仅发起本次提问的用户可以回答。"));
         }
-        let slot = self.slot(sid)?;
+        let slot = self.runs.slot(sid)?;
         let Ok(guard) = slot.control_gate().await else {
             return Ok(toast("warning", "会话正在处理，请稍后重试。"));
         };
@@ -277,7 +277,8 @@ impl Host {
             return Ok(stale());
         };
         if p.cursor.target.0 != request
-            || !receipt(&self.queue, &p.cursor.run, request)?.is_some_and(|r| r.message == message)
+            || !receipt(&self.runs.queue, &p.cursor.run, request)?
+                .is_some_and(|r| r.message == message)
         {
             return Ok(stale());
         }
@@ -287,12 +288,15 @@ impl Host {
         };
         let skipped = reply.status == "dismissed";
         self.feishu_client(route)?;
-        let (flight, output) = match self.claim_parked_answer(&session, request, reply, Some(route))
-        {
-            Ok(v) => v,
-            Err(Error::Conflict | Error::Denied) => return Ok(stale()),
-            Err(e) => return Err(e),
-        };
+        let (flight, output) =
+            match self
+                .runs
+                .claim_parked_answer(&session, request, reply, Some(route))
+            {
+                Ok(v) => v,
+                Err(Error::Conflict | Error::Denied) => return Ok(stale()),
+                Err(e) => return Err(e),
+            };
         self.resume_answer(sid, slot, guard, flight, output);
         Ok(toast(
             "success",
@@ -316,14 +320,14 @@ impl Host {
         if route.platform != Platform::Feishu {
             return;
         }
-        let Ok(Some(card)) = receipt(&self.queue, run, request) else {
+        let Ok(Some(card)) = receipt(&self.runs.queue, run, request) else {
             return;
         };
         let Ok(client) = self.feishu_client(route) else {
             return;
         };
         let element = md(status);
-        self.workers.spawn(async move {
+        self.runs.shared.workers.spawn(async move {
             if let Err(e) = client.replace_element(&card, ELEMENT, element).await {
                 log::warn!("feishu: could not close question form: {e}");
             }
@@ -490,7 +494,7 @@ mod tests {
         };
         let sid = {
             let (host, _, key) = open();
-            let queue = &host.queue;
+            let queue = &host.runs.queue;
             let sid = queue
                 .submit_channel(&key, "", &route(), json!({"message":"test"}))
                 .unwrap()
@@ -580,7 +584,7 @@ mod tests {
         };
         let (host, client, key) = open();
         // Keep the resumed worker offline; this test stops at the durable claim.
-        host.capacity.close();
+        host.runs.shared.capacity.close();
         let mut event = json!({"operator":{"open_id":"owner"},"context":{"open_chat_id":"chat","open_message_id":"card_message"},
             "action":{"tag":"button","name":"answer","form_value":{"choice_0":"1"},"value":{
                 "action":"ask_user","intent":"answer","scope_kind":"topic","thread_id":"topic","session_id":sid,"request_id":"request"}}});
@@ -600,7 +604,10 @@ mod tests {
                     .unwrap()["toast"]["type"],
                 "warning"
             );
-            assert_eq!(host.queue.lane(&sid).unwrap().question(), Some("request"));
+            assert_eq!(
+                host.runs.queue.lane(&sid).unwrap().question(),
+                Some("request")
+            );
         }
         assert_eq!(
             host.card_action(&client, &head, &event)
@@ -609,9 +616,10 @@ mod tests {
                 .unwrap()["toast"]["type"],
             "success"
         );
-        assert!(host.queue.lane(&sid).unwrap().running());
+        assert!(host.runs.queue.lane(&sid).unwrap().running());
         assert!(
-            host.queue
+            host.runs
+                .queue
                 .selected_channel(Platform::Feishu, &key)
                 .unwrap()
                 .is_none()

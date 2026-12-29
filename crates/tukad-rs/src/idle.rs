@@ -43,11 +43,14 @@ impl Scanner {
         let mut emitted = 0;
         for _ in 0..8 {
             let items = host
+                .runs
                 .queue
                 .idle_candidates(earliest, latest, self.after.as_ref())?;
             let end = items.len() < 32;
             for item in items {
-                if host.shutdown.is_cancelled() || host.capacity.available_permits() < 2 {
+                if host.runs.shared.shutdown.is_cancelled()
+                    || host.runs.shared.capacity.available_permits() < 2
+                {
                     return Ok(());
                 }
                 let key = (item.queue_revision, item.revision, item.activity);
@@ -88,17 +91,17 @@ impl Scanner {
 impl Host {
     pub fn start_idle_compaction(self: &Arc<Self>, minutes: u64, minimum: u64) -> Result<()> {
         let mut scanner = Scanner::new(minutes, minimum)?;
-        if self.shutdown.is_cancelled() || self.scanning.swap(true, Ordering::AcqRel) {
+        if self.runs.shared.shutdown.is_cancelled() || self.scanning.swap(true, Ordering::AcqRel) {
             return Err(Error::Conflict);
         }
         let host = self.clone();
-        self.workers.spawn(async move {
+        self.runs.shared.workers.spawn(async move {
             let mut tick = interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
-                    _=host.shutdown.cancelled()=>break,
+                    _=host.runs.shared.shutdown.cancelled()=>break,
                     _=tick.tick()=>{}
                 }
                 if host.restarting.load(Ordering::Acquire) {
@@ -125,12 +128,17 @@ impl Host {
 
     async fn summarize_idle(&self, item: &Candidate, minimum: u64) -> Result<bool> {
         let sid = &item.session;
-        let slot = self.slot(sid)?;
-        let cancel = self.shutdown.child_token();
-        let _permit = self.capacity.try_acquire().map_err(|_| Error::Conflict)?;
+        let slot = self.runs.slot(sid)?;
+        let cancel = self.runs.shared.shutdown.child_token();
+        let _permit = self
+            .runs
+            .shared
+            .capacity
+            .try_acquire()
+            .map_err(|_| Error::Conflict)?;
         let plan = {
             let _gate = slot.gate.try_lock().map_err(|_| Error::Conflict)?;
-            let lane = self.queue.lane(sid)?;
+            let lane = self.runs.queue.lane(sid)?;
             if !lane.idle_ready() || lane.revision != item.queue_revision {
                 return Err(Error::Conflict);
             }
@@ -144,7 +152,7 @@ impl Host {
             {
                 return Ok(false);
             }
-            let main = slot.runtime(self, &session)?;
+            let main = self.runtime(&slot, &session)?;
             if main.tasks.active()? {
                 return Err(Error::Unresolved);
             }
@@ -166,7 +174,7 @@ impl Host {
             plan
         };
         let _reservation = Reservation(&slot);
-        if self.queue.lane(sid)?.revision != item.queue_revision {
+        if self.runs.queue.lane(sid)?.revision != item.queue_revision {
             return Err(Error::Conflict);
         }
         let Some(draft) = plan.generate(cancel).await? else {
@@ -177,11 +185,11 @@ impl Host {
         // The journal verifies the queue generation atomically with append.
         // A concurrent delete, ABA after rollback, or even an enqueued input
         // not yet delivered to the runner invalidates this fork.
-        if slot.runtime(self, &latest)?.tasks.active()? {
+        if self.runtime(&slot, &latest)?.tasks.active()? {
             return Err(Error::Unresolved);
         }
         let cursor = draft.commit(&mut latest)?;
-        self.publish(
+        self.runs.publish(
             "session_updated",
             json!({"sessionId":sid,"eventId":cursor.target,"trigger":"idle"}),
         );
@@ -235,9 +243,10 @@ mod tests {
             signed_parts: false,
         }));
         let host = Host::open(store, local, model, "local".into(), &"x".repeat(32)).unwrap();
-        let mut events = host.updates.subscribe();
+        let mut events = host.runs.updates.subscribe();
         let input = json!({"message":"history ".repeat(1500)});
         let first = host
+            .runs
             .queue
             .submit("", Command::fresh("submit"), input)
             .unwrap();
@@ -248,16 +257,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebinding_keeps_one_task_subscription_and_publishes_fifo_finishes_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, sid) = with_history(&dir).await;
+        let slot = host.runs.slot(&sid).unwrap();
+        let original = host.session(&sid).unwrap();
+        let first = host.runtime(&slot, &original).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &host.runtime(&slot, &original).unwrap()
+        ));
+        host.config_generation.fetch_add(1, Ordering::Release);
+        let next = host.runtime(&slot, &original).unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert!(Arc::ptr_eq(first.tasks.book(), next.tasks.book()));
+        let book = Arc::downgrade(next.tasks.book());
+        drop((first, next));
+
+        let mut events = host.runs.updates.subscribe();
+        let items = ["first", "second"].map(|text| {
+            host.runs
+                .queue
+                .submit(&sid, Command::fresh("submit"), json!({"message":text}))
+                .unwrap()
+        });
+        host.kick(&sid).unwrap();
+        host.kick(&sid).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut last = 0;
+            for item in &items {
+                let mut run = Value::Null;
+                for kind in ["run_started", "run_finished"] {
+                    let event = loop {
+                        let notice = events.recv().await.unwrap();
+                        if matches!(notice.kind, "run_started" | "run_finished" | "run_error") {
+                            break notice;
+                        }
+                    };
+                    assert_eq!(event.kind, kind);
+                    let value = &event.value;
+                    assert_eq!(value["sessionId"], sid);
+                    assert_eq!(value["bootId"], host.runs.shared.boot);
+                    let revision = value["revision"].as_u64().unwrap();
+                    assert!(revision > last);
+                    last = revision;
+                    if kind == "run_started" {
+                        assert!(value.get("status").is_none());
+                        run = value["runId"].clone();
+                    } else {
+                        assert_eq!(value["runId"], run);
+                        assert_eq!(value["status"], "completed");
+                        assert!(value.get("error").is_none());
+                        let saved = host.runs.queue.lookup(&item.operation_id).unwrap().unwrap();
+                        assert_eq!(saved.run_id, run);
+                    }
+                }
+            }
+            let lane = host.runs.queue.lane(&sid).unwrap();
+            assert_eq!(lane.revision, last);
+            assert!(!lane.running());
+            assert_eq!(lane.pending(), 0);
+            assert_eq!(
+                host.session(&sid).unwrap().revision(),
+                original.revision() + 4
+            );
+            host.shutdown().await.unwrap();
+            assert!(host.runs.shared.workers.is_empty());
+            assert_eq!(host.runs.shared.capacity.available_permits(), 16);
+        })
+        .await
+        .expect("stalled before releasing workers");
+        drop((slot, host));
+        assert!(book.upgrade().is_none());
+    }
+
+    #[tokio::test]
     async fn saturated_workers_allow_removal_and_cancellation_before_compaction() {
         let dir = tempfile::tempdir().unwrap();
         let (host, sid) = with_history(&dir).await;
-        let slot = host.slot(&sid).unwrap();
+        let slot = host.runs.slot(&sid).unwrap();
         let before = host.session(&sid).unwrap().revision();
         let _occupied = host
+            .runs
+            .shared
             .capacity
-            .try_acquire_many(host.capacity.available_permits() as u32)
+            .try_acquire_many(host.runs.shared.capacity.available_permits() as u32)
             .unwrap();
         let queued = host
+            .runs
             .queue
             .submit(&sid, Command::fresh("submit"), json!({"message":"queued"}))
             .unwrap();
@@ -270,7 +357,7 @@ mod tests {
             remove.item_id = queued.item_id;
             remove.item_version = 1;
             remove.expected_revision = queued.revision;
-            host.queue.act(&sid, remove).unwrap();
+            host.runs.queue.act(&sid, remove).unwrap();
             host.kick(&sid).unwrap();
             drop(slot.gate.lock().await);
 
@@ -281,13 +368,18 @@ mod tests {
                 .unwrap();
             let mut stop = Command::fresh("stop");
             stop.target_run_id = run.run.0;
-            let receipt = host.queue.act(&sid, stop).unwrap();
+            let receipt = host.runs.queue.act(&sid, stop).unwrap();
             slot.cancel(&receipt.run_id).unwrap();
             host.kick(&sid).unwrap();
             drop(slot.gate.lock().await);
-            let settled = host.queue.lookup(&receipt.operation_id).unwrap().unwrap();
+            let settled = host
+                .runs
+                .queue
+                .lookup(&receipt.operation_id)
+                .unwrap()
+                .unwrap();
             assert_eq!(settled.state, "cancelled");
-            assert!(!host.queue.lane(&sid).unwrap().running());
+            assert!(!host.runs.queue.lane(&sid).unwrap().running());
             assert_eq!(host.session(&sid).unwrap().revision(), before);
         })
         .await
@@ -300,9 +392,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, id) = with_history(&dir).await;
         let sid = id.as_str();
-        let mut events = host.updates.subscribe();
+        let mut events = host.runs.updates.subscribe();
         let input = json!({"message":"history ".repeat(1500)});
         let first = host
+            .runs
             .queue
             .idle_candidates(0, now_ms(), None)
             .unwrap()
@@ -318,21 +411,23 @@ mod tests {
             matches!(&session.last().unwrap().change,Change::Summary{idle:Some(i),..} if i.useful())
         );
         let next = host
+            .runs
             .queue
             .idle_candidates(0, now_ms(), None)
             .unwrap()
             .pop()
             .unwrap();
         assert_eq!(first.activity, next.activity);
-        host.queue
+        host.runs
+            .queue
             .submit(sid, Command::fresh("submit"), input.clone())
             .unwrap();
         host.kick(sid).unwrap();
         while events.recv().await.unwrap().kind != "run_finished" {}
         let mut second = host.session(sid).unwrap();
-        let slot = host.slot(sid).unwrap();
-        let main = slot.runtime(&host, &second).unwrap();
-        let lane = host.queue.lane(sid).unwrap();
+        let slot = host.runs.slot(sid).unwrap();
+        let main = host.runtime(&slot, &second).unwrap();
+        let lane = host.runs.queue.lane(sid).unwrap();
         let plan = main
             .agent
             .prepare_idle(
@@ -349,12 +444,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        host.queue
+        host.runs
+            .queue
             .submit(sid, Command::fresh("submit"), input)
             .unwrap();
         assert!(matches!(draft.commit(&mut second), Err(Error::Conflict)));
         assert_eq!(host.session(sid).unwrap().revision(), 5);
-        assert_eq!(host.queue.lane(sid).unwrap().pending(), 1);
+        assert_eq!(host.runs.queue.lane(sid).unwrap().pending(), 1);
         host.shutdown().await.unwrap()
     }
 }

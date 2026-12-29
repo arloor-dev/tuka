@@ -38,13 +38,13 @@ impl Host {
             json!({})
         };
         self.edit_settings(&patch, "", false)?;
-        self.publish("oauth_callback", a.status()?);
+        self.runs.publish("oauth_callback", a.status()?);
         Ok(())
     }
     pub fn start_account_refresh(self: &Arc<Self>) -> Result<()> {
         let accounts = self.accounts()?;
         let h = self.clone();
-        self.workers.spawn(async move {
+        self.runs.shared.workers.spawn(async move {
             let mut timer = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_secs(15),
                 Duration::from_secs(1800),
@@ -53,7 +53,7 @@ impl Host {
             loop {
                 tokio::select! {
                     biased;
-                    _=h.shutdown.cancelled()=>{let _=accounts.cancel();break},
+                    _=h.runs.shared.shutdown.cancelled()=>{let _=accounts.cancel();break},
                     _=accounts.changed()=>{let _=h.oauth_update(false).await;},
                     _=timer.tick()=>{let _=accounts.sweep().await;}
                 }
@@ -67,7 +67,7 @@ impl Host {
             if let Ok(v) = a.status()
                 && v["pending"] == false
             {
-                self.publish("oauth_callback", v);
+                self.runs.publish("oauth_callback", v);
             }
             return Err(e);
         }
@@ -146,14 +146,14 @@ async fn start(
         .to_string();
     response["status"] = a.status()?;
     let host = h.clone();
-    h.workers.spawn(async move {
+    h.runs.shared.workers.spawn(async move {
         let end = async {
             tokio::select! {
-              _=host.shutdown.cancelled()=>{let _=a.cancel();},
+              _=host.runs.shared.shutdown.cancelled()=>{let _=a.cancel();},
               _=done.cancelled()=>{},
               _=tokio::time::sleep(Duration::from_secs(300))=>{
                   let _=a.expire(&id);
-                  if let Ok(v)=a.status(){host.publish("oauth_callback",v)}
+                  if let Ok(v)=a.status(){host.runs.publish("oauth_callback",v)}
               }
             }
         };
@@ -265,7 +265,7 @@ async fn cancel(State(h): App) -> Reply {
     let cancelled = a.cancel()?;
     let status = a.status()?;
     if cancelled {
-        h.publish("oauth_callback", status.clone())
+        h.runs.publish("oauth_callback", status.clone())
     }
     Ok(Json(json!({"status":status,"cancelled":cancelled})))
 }

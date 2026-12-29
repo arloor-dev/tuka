@@ -295,14 +295,23 @@ fn publish(tx: &Transaction<'_>, id: i64, from: Option<u64>) -> Result<()> {
 // Unmodified provider payloads and model-visible text must survive a fork.
 // Delivery receipts still belong only to the originating session.
 fn copy_inherited(tx: &Transaction<'_>, id: i64, e: &Entry, parent: i64) -> Result<()> {
-    let cols=EVENT.split(',').map(|name|match name{
-        "session_id"=>"?1",
-        "custom_metadata"=>"CASE WHEN json_valid(custom_metadata) THEN json_remove(custom_metadata,'$.tuka_async_ack','$.tuka_async_delivery','$.tuka_run_input_v1') ELSE custom_metadata END",
-        other=>other
-    }).collect::<Vec<_>>().join(",");
-    let n=tx.execute(&format!("INSERT INTO events({EVENT}) SELECT {cols} FROM events WHERE app_name=?2 AND user_id=?3
+    use crate::task_contract::{ACK_SOURCE, DELIVERY_SOURCE};
+    let cols = EVENT
+        .split(',')
+        .map(|name| match name {
+            "session_id" => "?1",
+            "custom_metadata" => {
+                "CASE WHEN json_valid(custom_metadata) THEN
+            json_remove(custom_metadata, '$.' || ?6, '$.' || ?7, '$.tuka_run_input_v1')
+            ELSE custom_metadata END"
+            }
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let n = tx.execute(&format!("INSERT INTO events({EVENT}) SELECT {cols} FROM events WHERE app_name=?2 AND user_id=?3
         AND session_id=(SELECT session FROM scopes WHERE id=?4 AND app=?2 AND user=?3) AND id=?5"),
-        params![e.scope.session,e.scope.app,e.scope.user,parent,e.id.0]).map_err(database)?;
+        params![e.scope.session,e.scope.app,e.scope.user,parent,e.id.0,ACK_SOURCE,DELIVERY_SOURCE]).map_err(database)?;
     if n != 1 {
         return Err(Error::Conflict);
     }

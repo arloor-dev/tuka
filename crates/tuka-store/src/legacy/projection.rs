@@ -4,7 +4,7 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use tuka_runtime::{
     Route,
-    message::{Content, Message, Role, replay},
+    message::{Content, Message, Role, replay_owned},
 };
 
 struct Event<'a> {
@@ -302,7 +302,7 @@ impl Archive {
             .into_iter()
             .map(|(_, m)| m)
             .collect::<Vec<_>>();
-        replay(&messages, &route.provider, route.signed_parts).map_err(Into::into)
+        replay_owned(messages, &route.provider, route.replay_policy()).map_err(Into::into)
     }
     fn project_items(
         &self,

@@ -48,11 +48,15 @@ sequenceDiagram
 
 | 排查问题 | 代码入口与职责 |
 | --- | --- |
-| 谁受理、派发和结算？ | [API](../crates/tukad-rs/src/api.rs)、[Worker](../crates/tukad-rs/src/worker.rs) 管理入口、会话执行权、取消和通知；[渠道](../crates/tukad-rs/src/channels/)接入飞书、微信和定时任务。 |
-| 谁配置每个 Agent？ | [tuka-agent](../crates/tuka-agent/src/main_agent.rs) 绑定工作区快照、工具表、记忆和后台任务；[模型路由](../crates/tukad-rs/src/settings/routes.rs)可为子代理指定独立连接。 |
+| 谁受理、派发和结算？ | [API](../crates/tukad-rs/src/api.rs) 受理请求，[Worker](../crates/tukad-rs/src/worker.rs) 接入宿主资源，[运行协调器](../crates/tukad-rs/src/run/coordinator.rs) 按所有者管理预约、执行名额、领取和结算。[渠道](../crates/tukad-rs/src/channels/)接入飞书、微信和定时任务。 |
+| 谁配置每个 Agent？ | [绑定器](../crates/tukad-rs/src/run/binding.rs) 按检查点、配置代次、模型目录版本、路由和思考档位决定是否复用。[MainAgent](../crates/tuka-agent/src/main_agent.rs) 装配快照、工具表、记忆和后台任务。[模型路由](../crates/tukad-rs/src/settings/routes.rs)可为子代理指定独立连接。 |
 | 谁推进执行？ | [Agent::drive](../crates/tuka-runtime/src/agent.rs) 驱动 [Engine::advance](../crates/tuka-harness/src/engine.rs)。内核只处理状态和回执，不执行网络、SQL 或命令；产品路径不经过内核库的示例 Runner。 |
-| 第二次模型请求包含什么？ | [Session](../crates/tuka-runtime/src/session.rs) 从持久事件投影有效历史，[内核](../crates/tuka-harness/src/message.rs)配对调用与结果；[Provider](../crates/tuka-provider/src/lib.rs) 编码、估算预算、解码流。 |
+| 第二次模型请求包含什么？ | [Session](../crates/tuka-runtime/src/session/projection.rs) 从持久事件投影有效历史，[内核](../crates/tuka-harness/src/message.rs)配对调用与结果；[Provider](../crates/tuka-provider/src/lib.rs) 编码、估算预算、解码流。 |
 | 谁执行和保存？ | [Runtime 工具注册表](../crates/tuka-runtime/src/tools.rs)调度[工具实现](../crates/tuka-tools/src/)；[tuka-store](../crates/tuka-store/src/lib.rs) 实现会话日志和文档存储，维护 SQLite / SQLCipher 与[持久队列](../crates/tuka-store/src/queue.rs)。 |
+
+[接纳](../crates/tuka-runtime/src/agent/admission.rs)在模型切换时先预检请求，再提交输入。[重进](../crates/tuka-runtime/src/agent/recovery.rs)从最后一次已确认的写入恢复调用额度和用量。[生成](../crates/tuka-runtime/src/agent/generation.rs)管理单次请求、重试和预览重置。[工具批次](../crates/tuka-runtime/src/agent/batch.rs)保存调用原序、派发顺序及回执。只有模型事件已提交才能执行工具，只有结果已提交才能调用工具的确认回调。
+
+[会话校验](../crates/tuka-runtime/src/session/validation.rs)先检查事件和当前前驱。日志写入成功后，[会话恢复](../crates/tuka-runtime/src/session/recovery.rs)推进状态和已提交事件的位置索引。写入结果不明时必须重新打开会话。各阶段的回归与性能数据见[运行时优化验收](runtime-optimization-report.md)，新旧版本对照命令见[性能复测](runtime-optimization-report.md#性能复测)。
 
 [工作区](../crates/Cargo.toml)通过本地路径依赖引入 `tuka-harness`；[内核库](../crates/tuka-harness/README.md)有独立的 `Cargo.lock` 和测试入口。
 
@@ -130,7 +134,7 @@ flowchart LR
 | 飞书 WebSocket、微信 iLink 长轮询 | 渠道在进程内提交，调度器领取后交回原渠道执行；无头模式不加载微信 | 按原聊天及线程或联系人投递，跨端答题不会更换目标 |
 | 定时任务 | 每次触发绑定独立会话，由调度执行器处理 | 结果保存在该会话，按绑定状态推送到渠道 |
 
-[Queue](../crates/tuka-store/src/queue.rs) 保存待发、领取、版本与回执；[Host](../crates/tukad-rs/src/worker.rs) 按会话调度。一次业务运行可跨多个执行段。实时引导更新当前轮，`ask_user` 按已提交的断点接续，模型内部续答不会领取下一条普通消息。
+[Queue](../crates/tuka-store/src/queue.rs) 保存待发、领取、版本与回执；[RunCoordinator](../crates/tukad-rs/src/run/coordinator.rs) 按会话调度。一次业务运行可跨多个执行段。实时引导更新当前轮，`ask_user` 按已提交的断点接续，模型内部续答不会领取下一条普通消息。
 
 宿主执行容量为 16，上传处理容量为 4。飞书网关允许 16 个事件在途，不同聊天、话题可并行，同一路由的消息和卡片操作按到达顺序处理，完成后才回复对应事件。单条消息的图片并行下载并按原顺序入队。微信同账号的收件顺序、绑定状态和同步游标仍由同一轮询流程维护。
 
@@ -160,8 +164,8 @@ flowchart LR
 | --- | --- | --- |
 | [会话队列](session-run-controller.md) | 下一条用户输入何时开始 | 只管本会话；子代理不是侧聊，也不占下一条消息的位置 |
 | [模型请求](../crates/tuka-provider/src/) | 模型能否在一条回复中给出多个调用 | 有工具时，Chat 和除通用 `Compatible` 外的 Responses 配置显式发 `parallel_tool_calls: true`。`Compatible` 省略而非设为 `false`，Gemini 走原生工具协议 |
-| [同批执行](../crates/tuka-runtime/src/agent.rs) | 本轮哪些调用能重叠 | 连续可并行调用默认 8 路，任一返回即可补位。完成事件实时发送，提交给模型的结果按原调用顺序排列 |
-| [后台任务](async-tasks.md) | 主 Agent 是否等待工具返回 | 启用 `asyncTasksV1` 时，[编码子代理](../crates/tuka-agent/src/tasks.rs)默认后台运行；Shell、浏览器和电脑操控默认同步。后台完成不会自行唤醒空闲会话 |
+| [同批执行](../crates/tuka-runtime/src/agent/batch.rs) | 本轮哪些调用能重叠 | 连续可并行调用默认 8 路，任一返回即可补位。完成事件实时发送，提交给模型的结果按原调用顺序排列 |
+| [后台任务](async-tasks.md) | 主 Agent 是否等待工具返回 | 启用 `asyncTasksV1` 时，[编码子代理](../crates/tuka-agent/src/tasks/tools.rs)默认后台运行；Shell、浏览器和电脑操控默认同步。后台完成不会自行唤醒空闲会话 |
 | [设备控制权](../crates/tuka-tools/src/control/registry.rs) | 哪个任务可以操控目标设备 | 电脑操控之间串行；支持并行的 Browser Bridge 可让不同标签页组并行。编码任务不受该锁保护，并行修改同一文件可能冲突 |
 
 同批 Shell、文件工具、网络请求、MCP 和子代理可以并行，权限仍逐次校验。单个工具实例按规范化路径协调 `Read`、`Write` 和 `Edit`，同文件可并发读，写入依调用顺序互斥。`apply_patch` 作为多文件操作单独调度。Shell 不解析脚本依赖；有先后关系的命令应合并成一条脚本或分批调用。跨会话和子代理间的同文件写入由调用方协调。
@@ -202,7 +206,7 @@ Tuka 在 [模型连接](../crates/tukad-rs/src/connections.rs) 中构建统一�
 
 - **长期记忆**由 `memory.enabled` 控制，默认关闭。启用后，[记忆服务](../crates/tuka-agent/src/memory.rs)独立于模型提供商运行。助手可在会话内主动调用 `memory_write` 和 `memory_delete`，用户可通过各端界面手动管理笔记。会话结束后不再触发模型调用来生成记忆。[记忆插件](../crates/tuka-agent/src/memory.rs)只在符合条件的会话首轮和压缩后的下一轮追加快照。编辑笔记不会改写历史快照、系统指令或工具声明。
 - **执行预算**：[产品配置](../crates/tukad-rs/src/settings.rs)兼容 `ADK_MAX_LLM_CALLS`。未设置、空值或非正整数对应内核的 `0`（不限次数）；正整数分别应用于主、子代理，非空且无法解析为整数时回退到 500。不要用隔离开发入口的默认值推断产品限制。
-- **重试**：[Runtime](../crates/tuka-runtime/src/agent.rs) 对传输、超时、截断和重复输出错误默认最多尝试 3 次，限流最多 6 次（均含首次）。指数退避带抖动，限流还考虑 `Retry-After`。重试不重复派发已执行的工具。
+- **重试**：[Runtime](../crates/tuka-runtime/src/agent/generation.rs) 对传输、超时、截断和重复输出错误默认最多尝试 3 次，限流最多 6 次（均含首次）。指数退避带抖动，限流还考虑 `Retry-After`。重试不重复派发已执行的工具。
 - **输入和输出预算**：[选模](../crates/tukad-rs/src/settings.rs)取目录中输入上限与共享窗口的较小值，结合本地限制；输出额度单独处理。切换到更小的窗口时，Runtime 在写入用户事件前预检历史、附件和本次输入。拒绝切换时不靠压缩强行通过。OAuth Responses 不发送 `max_output_tokens`。
 - **上下文压缩**：[Provider](../crates/tuka-provider/src/estimate.rs) 按候选请求估算，前台默认达到输入上限的 95% 时触发。优先压缩完整有效历史；摘要指令也放不下时只压缩安全前缀，保留未覆盖的后缀。前台另保护本轮首条用户消息。检查点提交后重建请求，当前执行段不重新扫描工作区。手动、闲时入口的并发保护和收益检查见[压缩机制与配置](context-compaction.md)。
 
@@ -244,7 +248,7 @@ MCP 的 `tools/list` 会随工具定义一起返回 `inputSchema`。守护进程
 
 ### 按需后台工具
 
-[TaskBook](../crates/tuka-agent/src/tasks.rs) 按会话管理任务，宿主复用活跃任务的状态。同步工具不会因耗时自动转后台。后台执行不持有会话运行预约，不自行追加父历史，也不唤醒空闲会话。主 Agent 可用 `await_task` 等待结果；未取走的终态结果在后续主模型请求前投递。SQLite 记录任务与通知，但不保存可重放的执行队列。详见[后台任务协议与恢复边界](async-tasks.md)。
+[TaskBook](../crates/tuka-agent/src/tasks/book.rs) 按会话管理任务，宿主复用活跃任务的状态。同步工具不会因耗时自动转后台。后台执行不持有会话运行预约，不自行追加父历史，也不唤醒空闲会话。主 Agent 可用 `await_task` 等待结果；未取走的终态结果在后续主模型请求前投递。SQLite 记录任务与通知，但不保存可重放的执行队列。详见[后台任务协议与恢复边界](async-tasks.md)。
 
 ## 3. 本地数据目录结构（`<data_dir>`）
 

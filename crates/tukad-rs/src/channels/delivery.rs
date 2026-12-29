@@ -27,7 +27,7 @@ impl WxReply {
         let bot = self.bot.clone();
         let peer = self.peer.clone();
         let context = self.context.clone();
-        h.workers.spawn(async move {
+        h.runs.shared.workers.spawn(async move {
             let ticket = tokio::select! {
                 _=stop.cancelled()=>return,
                 r=bot.ticket(&peer,&context)=>r.unwrap_or_default(),
@@ -69,20 +69,20 @@ impl WxReply {
                     item
                 }
             };
-            if !h.queue.weixin()?.is_some_and(|x| {
+            if !h.runs.queue.weixin()?.is_some_and(|x| {
                 x.id == self.account.id
                     && x.token == self.account.token
                     && x.peer == self.account.peer
             }) {
                 return Err(Error::Denied);
             }
-            h.queue.delivery(run, dest, i, None)?;
+            h.runs.queue.delivery(run, dest, i, None)?;
             let receipt = self
                 .bot
                 .send(&self.peer, &self.context, item)
                 .await
                 .map_err(|_| Error::Unresolved)?;
-            h.queue.delivery(
+            h.runs.queue.delivery(
                 run,
                 dest,
                 i,
@@ -180,6 +180,7 @@ impl Delivery {
 impl Host {
     fn wx_reply(&self, account: Weixin, peer: &str, cancel: &CancellationToken) -> Result<WxReply> {
         let context = self
+            .runs
             .queue
             .weixin_context(&account, peer)?
             .ok_or(Error::Unsupported)?;
@@ -212,6 +213,7 @@ impl Host {
                     return Err(Error::Denied);
                 }
                 let a = self
+                    .runs
                     .queue
                     .weixin()?
                     .filter(|a| {
@@ -241,13 +243,13 @@ impl Host {
                 send.fs = super::feishu::Cards::start(self, sid, f, None).await?;
             }
         } else if f.source() == "schedule" {
-            send.schedule = Some(self.queue.title(sid)?);
+            send.schedule = Some(self.runs.queue.title(sid)?);
             if self.local.managed || self.headless() {
                 send.fs =
                     super::feishu::Cards::start(self, sid, f, send.schedule.as_deref()).await?;
             }
             if self.local.managed
-                && let Some(a) = self.queue.weixin()?
+                && let Some(a) = self.runs.queue.weixin()?
                 && !a.peer.is_empty()
                 && a.paused_until <= now_ms() as i64
             {

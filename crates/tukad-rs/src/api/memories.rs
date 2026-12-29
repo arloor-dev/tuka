@@ -34,8 +34,10 @@ impl Host {
         if local.notebook.is_some() && !local.permissions.memory {
             return Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
         }
-        Ok(Memory::new(&self.queue.scope("notes"), self.store.clone())
-            .with_directory(local.notebook, local.permissions.memory))
+        Ok(
+            Memory::new(&self.runs.queue.scope("notes"), self.store.clone())
+                .with_directory(local.notebook, local.permissions.memory),
+        )
     }
     fn edit_note(&self, path: &str, expected: &str, content: Option<&str>) -> Reply {
         let m = self.memories()?;

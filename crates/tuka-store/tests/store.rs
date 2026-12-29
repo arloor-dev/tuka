@@ -893,3 +893,70 @@ fn rollback_invalidates_removed_submission_receipts_and_keeps_the_session() {
         assert_eq!(lane.epoch, 1);
     }
 }
+
+#[test]
+fn review_is_bound_to_the_committed_predecessor_and_owner() {
+    use tuka_runtime::message::{Content, Message, Output, Role};
+    use tuka_store::desktop::Credentials;
+    for desktop in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(if desktop {
+            Store::desktop(tmp.path(), &Credentials::new(None, "", "").unwrap()).unwrap()
+        } else {
+            Store::open(tmp.path().join("db"), None).unwrap()
+        });
+        let (q, receipt, _, _) = parallel_question(&store, false, Outcome::Interrupted);
+        let sid = &receipt.session_id;
+        let scope = q.scope(sid);
+        q.recover().unwrap();
+        let lane = q.lane(sid).unwrap();
+        let entries = store.read(&scope).unwrap();
+        assert_eq!(lane.gate, "needs_review");
+        let mut review = Entry {
+            revision: 4,
+            id: "verified".into(),
+            change: Change::Resolved {
+                target: "old-branch".into(),
+                kind_of_reply: ReplyKind::Review,
+                message: Message {
+                    role: Role::Tool,
+                    blocks: vec![
+                        Content::Result(Output {
+                            id: "slow".into(),
+                            name: "shell".into(),
+                            body: "{}".into(),
+                            media: vec![],
+                            aborted: false,
+                        })
+                        .into(),
+                    ],
+                },
+            },
+            ..entries[2].clone()
+        };
+        // Direct Journal append reaches the transactional queue check.
+        assert_eq!(store.append(&scope, &review), Err(Error::Conflict));
+        assert_eq!(store.read(&scope).unwrap().len(), 3);
+        assert_eq!(q.lane(sid).unwrap().revision, lane.revision);
+        let Change::Resolved { target, .. } = &mut review.change else {
+            unreachable!()
+        };
+        *target = entries[2].id.clone();
+        assert_eq!(
+            store.append_after(&scope, &review, Some(&"old-branch".into())),
+            Err(Error::Conflict)
+        );
+        for _ in 0..2 {
+            store
+                .append_after(&scope, &review, Some(&entries[2].id))
+                .unwrap();
+        }
+        assert_eq!(q.lane(sid).unwrap().question(), Some("verified"));
+        assert_eq!(store.read(&scope).unwrap().len(), 4);
+        let other = Scope {
+            user: "another".into(),
+            ..scope
+        };
+        assert!(store.read(&other).unwrap().is_empty());
+    }
+}

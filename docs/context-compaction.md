@@ -1,6 +1,6 @@
 # 上下文压缩机制与配置
 
-**压缩改变的是下一次模型请求看到的历史，不是删除原始对话。** [Runtime](../crates/tuka-runtime/src/agent/summary.rs) 生成交接摘要，校验通过后向会话追加 `Change::Summary`。[Session::project](../crates/tuka-runtime/src/session.rs) 从最新检查点恢复有效历史。摘要已经生成，不等于检查点已经提交。
+**压缩改变的是下一次模型请求看到的历史，不是删除原始对话。** [Runtime](../crates/tuka-runtime/src/agent/summary.rs) 生成交接摘要，校验通过后向会话追加 `Change::Summary`。[Session::project](../crates/tuka-runtime/src/session/projection.rs) 从最新检查点恢复有效历史。摘要已经生成，不等于检查点已经提交。
 
 ## 1. 压缩策略与配置
 
@@ -39,9 +39,11 @@ flowchart TD
 ```
 
 - **预算**：[估算器](../crates/tuka-provider/src/estimate.rs) 对实际协议投影中的工具、指令和多轮消息离线分词；图片、文件和不透明签名按类型预留。`prompt` 包含预留，`measured` 另加安全余量。触发判断看单次请求，不把工具循环的累计用量当窗口占用。
-- **选窗**：`plan_summary` 先尝试完整投影，包括已存在的检查点和可恢复的工具回放数据。若加上指令后超限，在 `Session::compact_boundary` 允许的位置二分查找。普通边界是完整轮次之间；前台还可在已收齐结果等安全位置切分。未送去摘要的后缀原样保留。闲时不接受部分窗口。
+- **选窗**：`plan_summary` 先尝试完整投影，包括已存在的检查点和可恢复的工具回放数据。若加上指令后超限，在 [Session::compact_boundary](../crates/tuka-runtime/src/session/checkpoint.rs) 允许的位置二分查找。普通边界是完整轮次之间；前台还可在已收齐结果等安全位置切分。未送去摘要的后缀原样保留。闲时不接受部分窗口。
 - **保护当前输入**：若 `live_head` 在覆盖范围内，重建时从原事件取回，放在检查点之后；若它仍在未覆盖的后缀中，则不会重复插入。提交的是带交接头的用户角色消息，不是模型的最终回答。
 - **工作区和临时数据**：压缩不会在当前执行段重新执行全部 Hook 或重扫规则。提交后重新投影历史、重读[后台任务通知](async-tasks.md)，保留本次请求的临时图片等尾注，再检查预算。预览和摘要不确认通知。下一次安全绑定时按[工作区快照](workbench-and-context.md#工作区快照何时更新)的检查点标记刷新。
+
+[Session 的窗口计算](../crates/tuka-runtime/src/session/checkpoint.rs)统一处理物理覆盖范围、旧记录的有效顺序、候选切点、受保护输入和快照标记。[摘要规划器](../crates/tuka-runtime/src/agent/summary.rs)使用这些边界生成摘要、检查预算并提交。[校验](../crates/tuka-runtime/src/session/validation.rs)在追加与重开时都检查覆盖范围。模型切换或压缩后重新构造临时投影，已展开的媒体不会进入事件索引。
 
 ## 3. 摘要请求与协议边界
 

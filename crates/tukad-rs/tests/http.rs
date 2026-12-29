@@ -596,8 +596,25 @@ async fn local_daemon_parks_and_resumes_after_restart() {
 }
 async fn scenario() {
     let log = Requests::default();
+    // The last two requests are the manual summary and the reviewed run.
+    // Stop the mock at each request until the client sees the live cursor.
+    let live = Arc::new(tokio::sync::Barrier::new(2));
+    let upstream = {
+        let live = live.clone();
+        move |state: State<Requests>, body: Json<Value>| {
+            let live = live.clone();
+            async move {
+                let index = state.0.lock().unwrap().len();
+                if matches!(index, 4 | 5) {
+                    live.wait().await;
+                    live.wait().await;
+                }
+                model(state, body).await
+            }
+        }
+    };
     let app = Router::new()
-        .route("/v1/responses", post(model))
+        .route("/v1/responses", post(upstream))
         .with_state(log.clone());
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", socket.local_addr().unwrap());
@@ -906,22 +923,53 @@ async fn scenario() {
     let start = start.json::<Value>().await.unwrap();
     assert_eq!(start["status"], "compacting");
     let attempt = start["runId"].as_str().unwrap();
-    let stream = c
-        .get(format!(
-            "{url}/sessions/{sid}/run-stream?runId={attempt}&bootId={current}"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let stream_url = format!("{url}/sessions/{sid}/run-stream?runId={attempt}&bootId={current}");
+    let read_live = async |endpoint: &str| {
+        live.wait().await;
+        let response = c.get(endpoint).send().await.unwrap();
+        let mut reader = tokio_util::io::StreamReader::new(
+            response.bytes_stream().map_err(std::io::Error::other),
+        );
+        let mut stream = String::new();
+        while !stream.ends_with("\n\n") || !stream.contains("event: cursor\n") {
+            assert_ne!(reader.read_line(&mut stream).await.unwrap(), 0);
+        }
+        assert_eq!(last_frame(&stream, "cursor")["running"], true);
+        live.wait().await;
+        tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut stream)
+            .await
+            .unwrap();
+        stream
+    };
+    let stream = read_live(&stream_url).await;
+    let (started, _) = stream.split_once("event: cursor\n").unwrap();
+    assert_eq!(
+        last_frame(started, "event")["parts"][0]["status"],
+        "compacting"
+    );
+    assert_eq!(last_frame(&stream, "cursor")["nextCursor"], 1);
     assert_eq!(last_frame(&stream, "done")["status"], "completed");
     assert!(stream.contains("compacting"));
     assert_eq!(
         last_frame(&stream, "event")["parts"][0]["status"],
         "completed"
     );
+    let compact_replay = c
+        .get(&stream_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // A terminal replay omits the transient cursor. All event bodies, the
+    // session header, and the terminal page must be byte-for-byte identical.
+    let recorded = stream
+        .split("\n\n")
+        .filter(|frame| !frame.starts_with("event: cursor\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert_eq!(recorded, compact_replay);
     let replay = c
         .post(&endpoint)
         .json(&operation)
@@ -986,17 +1034,12 @@ async fn scenario() {
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
     }
-    let resumed = c
-        .get(format!(
-            "{path}/run-stream?runId={}&bootId={current}",
-            review["cursor"]["run"].as_str().unwrap()
-        ))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let resume_url = format!(
+        "{path}/run-stream?runId={}&bootId={current}",
+        review["cursor"]["run"].as_str().unwrap()
+    );
+    let resumed = read_live(&resume_url).await;
+    assert_eq!(last_frame(&resumed, "cursor")["nextCursor"], 0);
     assert_eq!(last_frame(&resumed, "done")["status"], "completed");
     stop(child).await;
     provider.abort();
@@ -1005,8 +1048,43 @@ async fn scenario() {
     assert!(requests[5].to_string().contains("independently verified"));
     assert!(!requests[5].to_string().contains("real workspace contents"));
     assert_eq!(requests[4]["tool_choice"], "none");
-    assert!(requests[1].to_string().contains("real workspace contents"));
+    let first = requests[0]["input"].as_array().unwrap();
+    let second = requests[1]["input"].as_array().unwrap();
+    assert_eq!(&second[..first.len()], first);
+    assert_eq!(second.len(), first.len() + 2);
+    let call = &second[first.len()];
+    assert_eq!(call["type"], "function_call");
+    assert_eq!(call["name"], "Read");
+    assert_eq!(call["call_id"], "c0");
+    assert_eq!(call["arguments"], r#"{"path":"task.txt"}"#);
+    let result = second.last().unwrap();
+    assert_eq!(result["type"], "function_call_output");
+    assert_eq!(result["call_id"], call["call_id"]);
+    assert!(
+        result["output"]
+            .to_string()
+            .contains("real workspace contents")
+    );
+    assert_eq!(
+        &requests[2]["input"].as_array().unwrap()[..second.len()],
+        second
+    );
     assert!(requests[2].to_string().contains("chapter two"));
+    // The summary belongs to the original session. The reviewed turn is
+    // bound to a different session even though its model event was copied.
+    for (index, session) in [(0, sid), (5, uncertain.as_str())] {
+        let scope = tuka_runtime::Scope {
+            app: tuka_agent::main_agent::APP.into(),
+            user: "local".into(),
+            session: session.into(),
+            agent: tuka_agent::main_agent::PRIMARY.into(),
+        };
+        assert_eq!(requests[index]["model"], "fixture");
+        assert_eq!(
+            requests[index]["prompt_cache_key"],
+            scope.cache_key("fixture").unwrap()
+        );
+    }
     for req in &requests[1..5] {
         assert_eq!(req["tools"], requests[0]["tools"]);
         assert_eq!(req["input"][0], requests[0]["input"][0]);
@@ -1258,75 +1336,164 @@ async fn steer_delivers_saved_media_in_the_same_run_and_replays_once() {
     std::fs::create_dir(temp.path().join("project")).unwrap();
     let (child, url, _) = start(temp.path(), &base, &["--images", "--files"]).await;
     let timeout = Duration::from_secs(10);
-    let c = Client::builder().no_proxy().timeout(timeout).build().unwrap();
-    assert_eq!(get_json(&c, format!("{url}/capabilities")).await["features"]["steerAttachmentsV1"], true);
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .unwrap();
+    assert_eq!(
+        get_json(&c, format!("{url}/capabilities")).await["features"]["steerAttachmentsV1"],
+        true
+    );
     let upload = |name: &'static str, bytes: Vec<u8>| {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(name);
-        let req = c.post(format!("{url}/media")).bearer_auth(TOKEN)
+        let req = c
+            .post(format!("{url}/media"))
+            .bearer_auth(TOKEN)
             .multipart(reqwest::multipart::Form::new().part("file", part));
         async move {
-            let reply = req.send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+            let reply = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
             let m = &reply["media"];
             json!({"name":name,"mimeType":m["mimeType"],"url":m["uri"]})
         }
     };
-    let (image, file) = tokio::join!(upload("pixel.gif", STANDARD.decode(PIXEL).unwrap()), upload("demo.rs", b"Rust".to_vec()));
-    let send = |path: &str, body: &Value| c.post(format!("{url}/{path}")).bearer_auth(TOKEN).json(body);
-    let receipt = send("submissions", &json!({"operationId":"start","issuedAt":now_ms(),"historyEpoch":0,"message":"start"}))
-        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    let (image, file) = tokio::join!(
+        upload("pixel.gif", STANDARD.decode(PIXEL).unwrap()),
+        upload("demo.rs", b"Rust".to_vec())
+    );
+    let send = |path: &str, body: &Value| {
+        c.post(format!("{url}/{path}"))
+            .bearer_auth(TOKEN)
+            .json(body)
+    };
+    let receipt = send(
+        "submissions",
+        &json!({"operationId":"start","issuedAt":now_ms(),"historyEpoch":0,"message":"start"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
     let sid = receipt["sessionId"].as_str().unwrap();
     let path = format!("sessions/{sid}");
     let direct = format!("{path}/steer");
     let action = format!("{path}/queue-actions");
     let snapshot = || get_json(&c, format!("{url}/{path}/run-state"));
-    let first = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    let first = tokio::time::timeout(timeout, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!first.contains("base64,"));
     let run = snapshot().await["active"]["runId"].clone();
     let mut bad = file.clone();
     bad["url"] = json!("0".repeat(64));
-    let rejected = send(&direct, &json!({"message":"do not interrupt","files":[bad]})).send().await.unwrap();
+    let rejected = send(
+        &direct,
+        &json!({"message":"do not interrupt","files":[bad]}),
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(rejected.json::<Value>().await.unwrap()["code"], "media_missing");
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["code"],
+        "media_missing"
+    );
     for invalid in [
         json!({"images":[{"name":"pixel.gif","mimeType":"image/gif","data":PIXEL}]}),
         json!({"message":"do not interrupt","files":[image]}),
         json!({"message":"do not interrupt","images":vec![image.clone(); 5]}),
         json!({"message":"/plan","files":[file]}),
     ] {
-        assert_eq!(send(&direct, &invalid).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            send(&direct, &invalid).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     // Android uses /steer; no text is required with an uploaded image.
     let mut cmd = json!({"operationId":"image","issuedAt":now_ms(),"historyEpoch":0,"targetRunId":run,"images":[image]});
-    let accepted = send(&direct, &cmd).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    let accepted = send(&direct, &cmd)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
     assert_eq!(accepted["steer"]["attachmentCount"], 1);
     assert!(!accepted.to_string().contains("tuka-media://"));
-    let second = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    let second = tokio::time::timeout(timeout, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(second.contains(PIXEL) && !second.contains("do not interrupt"));
-    assert_eq!(send(&direct, &cmd).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        send(&direct, &cmd).send().await.unwrap().status(),
+        StatusCode::OK
+    );
     cmd["images"][0]["name"] = json!("changed.gif");
-    assert_eq!(send(&direct, &cmd).send().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        send(&direct, &cmd).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
 
     // Convert an attachment-only FIFO item, preserving its original contents.
     send("submissions", &json!({"sessionId":sid,"operationId":"queue","issuedAt":now_ms(),"historyEpoch":0,"files":[file]}))
         .send().await.unwrap().error_for_status().unwrap();
     let state = snapshot().await;
     let item = &state["queue"][0];
-    assert!(item["allowedActions"].as_array().unwrap().contains(&json!("convert_to_steer")));
-    send(&action, &json!({"action":"convert_to_steer","operationId":"convert","issuedAt":now_ms(),
+    assert!(
+        item["allowedActions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("convert_to_steer"))
+    );
+    send(
+        &action,
+        &json!({"action":"convert_to_steer","operationId":"convert","issuedAt":now_ms(),
         "historyEpoch":0,"expectedRevision":state["revision"],"targetRunId":run,
-        "itemId":item["itemId"],"itemVersion":item["itemVersion"]}))
-        .send().await.unwrap().error_for_status().unwrap();
-    let third = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+        "itemId":item["itemId"],"itemVersion":item["itemVersion"]}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let third = tokio::time::timeout(timeout, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(third.contains("data:text/plain;base64,UnVzdA=="));
     assert_eq!(snapshot().await["queue"], json!([]));
 
     // Desktop uses queue-actions for direct, mixed guidance.
-    let events = c.get(format!("{url}/events")).bearer_auth(TOKEN).send().await.unwrap();
+    let events = c
+        .get(format!("{url}/events"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
     send(&action, &json!({"action":"steer","operationId":"mixed","issuedAt":now_ms(),
         "historyEpoch":0,"targetRunId":run,"message":"finish with file","images":[image],"files":[file]}))
         .send().await.unwrap().error_for_status().unwrap();
-    let last = tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+    let last = tokio::time::timeout(timeout, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(last.matches(PIXEL).count(), 2);
     assert_eq!(last.matches("data:text/plain;base64,UnVzdA==").count(), 2);
     let notices = notices_until(events, |n| n["type"] == "run_finished").await;
@@ -1336,7 +1503,12 @@ async fn steer_delivers_saved_media_in_the_same_run_and_replays_once() {
     stop(child).await;
     let (child, url, _) = start(temp.path(), &base, &["--images", "--files"]).await;
     let detail = get_json(&c, format!("{url}/{path}")).await;
-    let users: Vec<_> = detail["events"].as_array().unwrap().iter().filter(|e| e["author"] == "user").collect();
+    let users: Vec<_> = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["author"] == "user")
+        .collect();
     assert_eq!(users.len(), 4);
     assert!(users.iter().all(|e| e["invocationId"] == run));
     assert_eq!(users[1]["parts"][0]["name"], "pixel.gif");

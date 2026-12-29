@@ -665,7 +665,7 @@ impl Host {
         s.save(before, &self.store)?;
         let result = json!({"settings":s.view(&next.default),"restartRequired":false});
         self.publish_profiles(next);
-        self.publish("instance_settings_changed", Value::Null);
+        self.runs.publish("instance_settings_changed", Value::Null);
         Ok(result)
     }
 }
@@ -721,7 +721,7 @@ mod tests {
         let mut config = Settings::load(root.path(), Some(work.path().into()), None).unwrap();
         config.env = json!({});
         let host = Host::desktop(store.clone(), config, &"t".repeat(40)).unwrap();
-        let mut events = host.updates.subscribe();
+        let mut events = host.runs.updates.subscribe();
         let rev = host.profiles().settings.as_ref().unwrap().revision();
         let first=host.edit_settings(&json!({"thirdPartyResponses":{"create":[{"name":"local","baseUrl":"http://localhost:9099/v1","apiKey":"isolated-test-key","model":"alpha"}]}}),&rev,true).unwrap();
         assert!(!first.to_string().contains("isolated-test-key"));

@@ -30,11 +30,11 @@ fn invalid(message: &str) -> Response {
         .into_response()
 }
 async fn list(State(h): App) -> Reply {
-    Ok(Json(json!({"schedules":h.queue.schedules()?})))
+    Ok(Json(json!({"schedules":h.runs.queue.schedules()?})))
 }
 async fn one(State(h): App, Path(raw): Path<String>) -> Reply {
     Ok(Json(
-        json!({"schedule":h.queue.schedule(id(&raw)?).map_err(missing)?}),
+        json!({"schedule":h.runs.queue.schedule(id(&raw)?).map_err(missing)?}),
     ))
 }
 async fn create(State(h): App, body: axum::body::Bytes) -> Reply<Response> {
@@ -54,7 +54,7 @@ fn save(h: &Host, id: Option<i64>, raw: &[u8]) -> Reply<Response> {
     if let Err(message) = draft.normalize(id.is_none()) {
         return Ok(invalid(message));
     }
-    let task = match h.queue.save_schedule(id, draft) {
+    let task = match h.runs.queue.save_schedule(id, draft) {
         Err(Error::Conflict) if id.is_none() => {
             return Ok(invalid("每个用户最多创建 20 个定时任务"));
         }
@@ -68,10 +68,10 @@ fn save(h: &Host, id: Option<i64>, raw: &[u8]) -> Reply<Response> {
     Ok((status, Json(json!({"schedule":task}))).into_response())
 }
 async fn delete(State(h): App, Path(raw): Path<String>) -> Reply<StatusCode> {
-    let cancelled = h.queue.delete_schedule(id(&raw)?).map_err(missing)?;
+    let cancelled = h.runs.queue.delete_schedule(id(&raw)?).map_err(missing)?;
     for sid in cancelled {
-        if let Ok(lane) = h.queue.lane(&sid) {
-            h.changed(&lane)
+        if let Ok(lane) = h.runs.queue.lane(&sid) {
+            h.runs.changed(&lane)
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -97,11 +97,11 @@ async fn run(State(h): App, Path(raw): Path<String>) -> Reply<Response> {
 impl Host {
     pub fn start_schedules(self: &Arc<Self>) {
         let h = self.clone();
-        self.workers.spawn(async move {
+        self.runs.shared.workers.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tokio::select! {biased;_=h.shutdown.cancelled()=>break,_=ticker.tick()=>{}}
+                tokio::select! {biased;_=h.runs.shared.shutdown.cancelled()=>break,_=ticker.tick()=>{}}
                 if let Err(e) = h.schedule_tick(None) {
                     log::warn!("claim scheduled tasks failed: {}", code(e));
                 }
@@ -109,12 +109,13 @@ impl Host {
         });
     }
     fn schedule_tick(self: &Arc<Self>, manual: Option<i64>) -> Result<Vec<Task>> {
-        if self.shutdown.is_cancelled() {
+        if self.runs.shared.shutdown.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let profiles = self.profiles();
         let local = self.live_local();
         let queue = self
+            .runs
             .queue
             .clone()
             .with_fallback_roots(&local.sources.roots)
@@ -123,9 +124,11 @@ impl Host {
         for t in &tasks {
             for occurrence in &t.pending_occurrences {
                 let sid = &occurrence.session_id;
-                self.publish("session_updated", json!({"sessionId":sid}));
+                self.runs
+                    .publish("session_updated", json!({"sessionId":sid}));
                 if let Err(e) = self.kick(sid) {
-                    self.publish("run_error", json!({"sessionId":sid,"code":code(e)}));
+                    self.runs
+                        .publish("run_error", json!({"sessionId":sid,"code":code(e)}));
                 }
             }
         }

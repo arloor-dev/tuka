@@ -24,9 +24,9 @@ fn choose<'a>(first: &'a str, second: &'a str) -> &'a str {
 async fn bind(State(h): App, Query(q): Query<Pair>) -> Reply {
     let code = choose(&q.token, &q.code);
     if code.is_empty() {
-        return Ok(Json(h.queue.feishu_status()?));
+        return Ok(Json(h.runs.queue.feishu_status()?));
     }
-    let v = h.queue.feishu_code(code, false)?;
+    let v = h.runs.queue.feishu_code(code, false)?;
     Ok(Json(
         json!({"valid":v["valid"],"reason":v["reason"].as_str().unwrap_or_default(),
         "conflict":v["conflict"].as_str().unwrap_or_default(),"alreadyBound":v["alreadyBound"]==true,
@@ -34,7 +34,7 @@ async fn bind(State(h): App, Query(q): Query<Pair>) -> Reply {
     ))
 }
 async fn confirm(State(h): App, Json(q): Json<Pair>) -> Reply<Response> {
-    let v = h.queue.feishu_code(choose(&q.code, &q.token), true)?;
+    let v = h.runs.queue.feishu_code(choose(&q.code, &q.token), true)?;
     if v["ok"] == true {
         return Ok(Json(v).into_response());
     }
@@ -67,6 +67,6 @@ async fn confirm(State(h): App, Json(q): Json<Pair>) -> Reply<Response> {
 }
 async fn unbind(State(h): App) -> Reply {
     Ok(Json(
-        json!({"ok":true,"bound":false,"removed":h.queue.feishu_unbind(None)?}),
+        json!({"ok":true,"bound":false,"removed":h.runs.queue.feishu_unbind(None)?}),
     ))
 }

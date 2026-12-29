@@ -4,7 +4,11 @@
 
 **回放的验收点是工具执行后发给模型的第二个请求。** 第一个请求能流式输出、工具能执行、界面能显示思考摘要，都无法证明上游收到了续接所需的状态。对比第一轮的输出项和第二轮的输入项，逐项核对顺序、签名位置和工具结果归属。
 
-当前链路：[流式解码](../crates/tuka-provider/src/stream.rs) → `Generation.blocks` → [Runtime 提交模型和工具事件](../crates/tuka-runtime/src/agent.rs) → [Session::project_range](../crates/tuka-runtime/src/session.rs) → [message::replay](../crates/tuka-harness/src/message.rs) → [协议编码](../crates/tuka-provider/src/lib.rs)。旧版 Go 桥接层只适用于[迁移前的历史版本](../crates/tuka-harness/docs/GO-REMOVAL.md)。
+当前链路：[流式解码](../crates/tuka-provider/src/stream.rs) → `Generation.blocks` → [Runtime 提交模型和工具事件](../crates/tuka-runtime/src/agent.rs) → [Session::project_range](../crates/tuka-runtime/src/session/projection.rs) → [message::replay_owned](../crates/tuka-harness/src/message.rs) → [协议编码](../crates/tuka-provider/src/lib.rs)。旧版 Go 桥接层只适用于[迁移前的历史版本](../crates/tuka-harness/docs/GO-REMOVAL.md)。
+
+[Route::replay_policy](../crates/tuka-runtime/src/contract.rs) 从现有 `signed_parts` 导出 `Standard` 或 `RequireSignedCalls`。前者按原规则补配孤立回执，后者将其标为历史数据，不伪造缺少签名的调用。两种策略都按连接筛选私有块。即使无需重排，仍会校验消息并清除不属于当前连接的回放数据。已拥有的临时历史可直接移动给 `replay_owned`，借用入口 `replay_with_policy` 保留调用方的原消息。
+
+[原生适配器](../crates/tuka-provider/src/gemini.rs)和[旧消息读取](../crates/tuka-store/src/legacy/content.rs)共用 `message::args_or_empty`。仅缺失或 JSON null 转为空对象。非空参数仍由协议适配器校验。
 
 ## 1. 先确认走哪条协议
 
@@ -151,7 +155,7 @@
 
 - [Engine](../crates/tuka-harness/src/engine.rs) 在模型事件提交后才决定续跑。`Empty` 和 `Search` 共享连续两次续跑额度，第 3 次仍属于这两类则返回 `Exhausted`。连续纯思考有独立保护。续跑不领取下一条普通输入，也不会重做上一批工具。
 - 三方连接实际声明 `web_search` 且 `sources` 仅为 `doubao` 时，[来源解析](../crates/tuka-provider/src/responses/sources.rs)还会检查托管搜索后正文为空、终条含有效 URL 引用等条件。满足条件时使用临时检索材料续答，不能从过去的来源附注重新触发。
-- [Agent::finish_request](../crates/tuka-runtime/src/agent.rs) 只在配置了续写提示、没有其他尾部消息或上下文且历史以 Assistant 消息结束时追加通用续写提示，不把它写成用户输入。
+- [Agent::finish_request](../crates/tuka-runtime/src/agent/generation.rs) 只在配置了续写提示、没有其他尾部消息或上下文且历史以 Assistant 消息结束时追加通用续写提示，不把它写成用户输入。
 
 ## 5. 新增厂商或字段时如何验收
 

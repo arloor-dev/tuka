@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Cursor, Entry, message::MessageId, user_message};
-use tuka_harness::context::compact::{Compaction, Domain, Fact, Window};
+use tuka_harness::context::compact::{Compaction, Domain, Window};
 
 /// Supplied by the product. The runtime neither invents a directive nor
 /// interpolates untrusted history into the system instruction.
@@ -49,23 +49,6 @@ pub struct SummaryDraft {
     cancel: CancellationToken,
 }
 
-fn facts(session: &Session, through: usize, head: Option<&MessageId>) -> Vec<Fact> {
-    let entries = Session::effective(&session.entries()[session.native_start()..through])
-        .filter(|e| Some(&e.id) != head);
-    session
-        .compaction()
-        .filter(|e| matches!(e.change, Change::Summary { .. }))
-        .into_iter()
-        .chain(entries)
-        .map(|e| Fact {
-            id: e.id.clone(),
-            revision: e.revision,
-            branch: String::new(),
-            isolation: session.scope().user.clone(),
-            live: false,
-        })
-        .collect()
-}
 impl Agent {
     pub fn prepare_summary<'a>(
         &self,
@@ -94,25 +77,9 @@ impl Agent {
         let Some(tip) = session.last() else {
             return Ok(None);
         };
-        let mut from_end = session
-            .entries()
-            .iter()
-            .enumerate()
-            .skip(session.through())
-            .rev()
-            .filter_map(|(i, e)| (e.original() && e.is_input()).then_some(i));
-        let mut through = session.entries().len();
-        for _ in 0..policy.retain_turns {
-            let Some(start) = from_end.next() else {
-                return Ok(None);
-            };
-            through = start;
-        }
-        if !session.compactable_range(through, live_head)
-            || !session.compact_boundary(through, live_head.is_some())
-        {
+        let Some(mut through) = session.summary_cutoff(policy.retain_turns, live_head) else {
             return Ok(None);
-        }
+        };
         // Keep the entire cache-safe fork whenever it fits. If the
         // directive itself would overflow the context, choose the longest
         // safe prefix locally. A suffix that did not go to the summarizer
@@ -145,9 +112,7 @@ impl Agent {
         };
         let mut history = fits(through)?;
         if history.is_none() {
-            let boundaries: Vec<_> = (session.through() + 1..through)
-                .filter(|&i| session.compact_boundary(i, live_head.is_some()))
-                .collect();
+            let boundaries = session.summary_boundaries(through, live_head.is_some());
             let (mut left, mut right) = (0, boundaries.len());
             while left < right {
                 let mid = left + (right - left) / 2;
@@ -180,7 +145,7 @@ impl Agent {
         };
         let mut gate = Compaction::default();
         let window = gate
-            .prepare(&domain, &facts(session, through, live_head))
+            .prepare(&domain, &session.summary_facts(through, live_head))
             .ok_or(Error::Conflict)?;
         let budget_before = if live_head.is_none() {
             // A full projection over the byte cap has no token estimate.
@@ -334,7 +299,7 @@ impl SummaryDraft {
         gate.validate(
             &window,
             &domain,
-            &facts(session, through, live_head.as_ref()),
+            &session.summary_facts(through, live_head.as_ref()),
         )?;
         let message = user_message(self.text);
         let mut budget_after = None;
@@ -573,18 +538,7 @@ impl Agent {
         if minimum == 0 || policy.retain_turns != 0 {
             return Err(Error::Config);
         }
-        if !matches!(session.recovery()?, Recovery::Complete)
-            || matches!(
-                session.last().map(|e| &e.change),
-                Some(Change::Summary { .. })
-            )
-            || session.entries()[session.through()..]
-                .iter()
-                .filter(|e| e.original())
-                .take(2)
-                .count()
-                < 2
-        {
+        if !matches!(session.recovery()?, Recovery::Complete) || !session.has_idle_content() {
             return Ok(None);
         }
         let Some(plan) = self.prepare_summary(session, policy)? else {
@@ -599,25 +553,12 @@ impl Agent {
         // Subtract the stable prefix and any existing checkpoint before
         // applying the new-history threshold. Large tool catalogs alone do
         // not justify charging for another summary.
-        let old = match session.compaction().map(|e| &e.change) {
-            Some(Change::Summary { message, .. }) => vec![message.clone()],
-            Some(Change::Saved(_)) => Session::effective(session.entries())
-                .filter_map(|e| {
-                    let Change::Saved(r) = &e.change else {
-                        return None;
-                    };
-                    r.checkpoint.as_ref()?;
-                    r.projected.as_ref().or(r.message.as_ref()).cloned()
-                })
-                .collect(),
-            _ => vec![],
-        };
         let Some(base) = measured(
             self.model.as_ref(),
             &plan.prefix,
             session.scope(),
             self.config.max_output_tokens,
-            old,
+            session.checkpoint_messages(),
         )?
         else {
             return Ok(None);

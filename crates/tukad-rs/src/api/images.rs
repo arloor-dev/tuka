@@ -56,7 +56,7 @@ impl Host {
         let guard = FLIGHTS[slot].lock().await;
         let permit = SLOTS.acquire().await.map_err(|_| Error::Storage)?;
         let store = self.store.clone();
-        let owner = self.queue.owner().to_owned();
+        let owner = self.runs.queue.owner().to_owned();
         let url = raw.to_owned();
         let local = reference(raw).map(str::to_owned);
         let cached = tokio::task::spawn_blocking(move || -> Result<_> {

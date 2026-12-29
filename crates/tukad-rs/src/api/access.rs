@@ -172,7 +172,7 @@ async fn dispatch(h: Arc<Host>, mut req: Request, remote: Source, next: Next) ->
     if req.method() == Method::OPTIONS {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    if h.shutdown.is_cancelled() {
+    if h.runs.shared.shutdown.is_cancelled() {
         return Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "shutdown"));
     }
     if req.uri().path() == "/healthz" {

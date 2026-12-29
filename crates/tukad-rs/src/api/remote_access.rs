@@ -118,7 +118,7 @@ pub(super) async fn restart(
         return Err(Failure(StatusCode::BAD_REQUEST, "invalid_argument"));
     }
     let _gate = h.writes.try_write().map_err(|_| busy())?;
-    if h.restarting.load(Ordering::Acquire) || input.expected_boot_id != h.boot {
+    if h.restarting.load(Ordering::Acquire) || input.expected_boot_id != h.runs.shared.boot {
         return Err(busy());
     }
     h.profiles()
@@ -130,18 +130,8 @@ pub(super) async fn restart(
     if h.local.controllers.runs().is_some_and(|r| r.busy()) {
         return Err(busy());
     }
-    for slot in h.slots.lock().map_err(|_| Error::Storage)?.values() {
-        let Ok(_guard) = slot.gate.try_lock() else {
-            return Err(busy());
-        };
-        if slot.scheduled.load(Ordering::Acquire)
-            || slot.summary.lock().map_err(|_| Error::Storage)?.is_some()
-            || slot
-                .current()?
-                .is_some_and(|main| main.tasks.active().unwrap_or(true))
-        {
-            return Err(busy());
-        }
+    if h.runs.busy_for_restart()? {
+        return Err(busy());
     }
     h.restarting.store(true, Ordering::Release);
     let owner = h.clone();
@@ -151,6 +141,6 @@ pub(super) async fn restart(
     });
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({"bootId":h.boot,"requestId":input.request_id})),
+        Json(json!({"bootId":h.runs.shared.boot,"requestId":input.request_id})),
     ))
 }

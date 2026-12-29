@@ -82,7 +82,7 @@ impl Address {
         if let Some(r) = &self.route {
             h.feishu_client(r)?;
         } else if let Target::Open(open) = &self.followup {
-            if h.queue.feishu_recipient()?.as_ref() != Some(open) {
+            if h.runs.queue.feishu_recipient()?.as_ref() != Some(open) {
                 return Err(Error::Denied);
             }
         } else {
@@ -138,7 +138,7 @@ impl Cards {
             let Some(name) = schedule else {
                 return Ok(None);
             };
-            let Some(open) = h.queue.feishu_recipient()? else {
+            let Some(open) = h.runs.queue.feishu_recipient()? else {
                 return Ok(None);
             };
             let link = h.channels.fs.lock().map_err(|_| Error::Storage)?;
@@ -169,7 +169,7 @@ impl Cards {
         } else {
             ("feishu".into(), None)
         };
-        h.queue.delivery(&f.run, &destination, 0, None)?;
+        h.runs.queue.delivery(&f.run, &destination, 0, None)?;
         let card = match timeout(Duration::from_secs(10), address.client.card(&first, &title)).await
         {
             Ok(Ok(c)) => c,
@@ -202,7 +202,7 @@ impl Cards {
         let (tx, rx) = mpsc::unbounded_channel();
         Ok(Some(Self {
             feed: Arc::new(Feed(tx)),
-            done: h.workers.spawn(stream.consume(rx)),
+            done: h.runs.shared.workers.spawn(stream.consume(rx)),
         }))
     }
     pub(in crate::channels) fn hook(&self) -> Arc<dyn Hook> {
@@ -239,7 +239,7 @@ impl Stream {
             if !self.uploads.contains_key(link.source) {
                 let dest = self.address.clone();
                 let raw = link.source.to_owned();
-                let task = self.address.host.workers.spawn(async move {
+                let task = self.address.host.runs.shared.workers.spawn(async move {
                     timeout(Duration::from_secs(20), dest.upload(&raw))
                         .await
                         .map_err(|_| Error::Timeout)?
@@ -290,6 +290,7 @@ impl Stream {
             self.part += 1;
             self.address
                 .host
+                .runs
                 .queue
                 .delivery(&self.run, &self.destination, self.part, None)?;
             self.card = Some(
@@ -308,7 +309,7 @@ impl Stream {
             card.close(fallback.as_deref().unwrap_or(&full))
                 .await
                 .map_err(|_| Error::Unresolved)?;
-            self.address.host.queue.delivery(
+            self.address.host.runs.queue.delivery(
                 &self.run,
                 &self.destination,
                 self.part,

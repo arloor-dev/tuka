@@ -38,6 +38,11 @@ impl Model for Script {
         &self.route
     }
     async fn generate(&self, r: &Request<'_>, _: &mut Stream<'_>) -> Result<Generation> {
+        // Scheduling metadata must never alter the model-visible tool list.
+        assert_eq!(
+            r.prefix.declarations_hash()?,
+            "e9d71d80667d83a69371c372931d41ec89c157f0b4a6babe8848010789a1f9f7"
+        );
         let n = self.index.fetch_add(1, Ordering::Relaxed);
         let media = r
             .messages()

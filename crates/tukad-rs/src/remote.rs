@@ -250,7 +250,7 @@ impl Host {
                         status["lastError"] = json!(err.to_string());
                     }
                     Ok(socket) => {
-                        let stop = self.shutdown.child_token();
+                        let stop = self.runs.shared.shutdown.child_token();
                         status["state"] = json!("listening");
                         status["boundAddr"] =
                             json!(socket.local_addr().ok().map(|x| x.to_string()));
@@ -260,7 +260,7 @@ impl Host {
                         });
                         let host = self.clone();
                         let app = api::remote_router(host.clone());
-                        self.workers.spawn(async move {
+                        self.runs.shared.workers.spawn(async move {
                             let result = crate::http::serve(
                                 socket,
                                 app,

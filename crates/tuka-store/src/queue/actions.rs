@@ -483,8 +483,7 @@ impl Queue {
                     "SELECT EXISTS(SELECT 1 FROM tuka_hitl_questions WHERE app=? AND user=? AND sid=? AND phase='needs_review')",
                     params![self.app,self.user,lane.session], |row| row.get::<_,bool>(0)).map_err(database)?)
             {
-                lane.gate = "ready".into();
-                lane.pause = if lane.pending() == 0 { String::new() } else { "manual".into() };
+                lane.reviewed();
             }
             if removing {
                 schedules::settle(tx, &self.user, &lane.session, "skipped", "")?;

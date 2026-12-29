@@ -144,7 +144,8 @@ impl Host {
         } else {
             self.connection_name(sid)?
         };
-        let global = self.queue.owner() == "local" && r.chat_type == "p2p" && p.settings.is_some();
+        let global =
+            self.runs.queue.owner() == "local" && r.chat_type == "p2p" && p.settings.is_some();
         let subtitle = if global {
             format!("实例默认：{}。切换将开启新会话并更新实例默认。", p.default)
         } else {
@@ -185,7 +186,10 @@ impl Host {
         } else {
             None
         };
-        let (items, more) = self.queue.channel_page(cursor, verb == "sessions_prev")?;
+        let (items, more) = self
+            .runs
+            .queue
+            .channel_page(cursor, verb == "sessions_prev")?;
         let mut rows = vec![];
         for it in &items {
             let current = it.id == sid;
@@ -258,13 +262,13 @@ impl Host {
     fn memory_card(&self, r: &Route, action: &Value) -> Result<Value> {
         let local = self.live_local();
         if !local.permissions.memory
-            || self.queue.owner() != "local"
+            || self.runs.queue.owner() != "local"
             || r.chat_type != "p2p"
             || self.feishu_client(r).is_err()
         {
             return Err(Error::Denied);
         }
-        let book = Memory::new(&self.queue.scope("notes"), self.store.clone())
+        let book = Memory::new(&self.runs.queue.scope("notes"), self.store.clone())
             .with_directory(local.notebook, true);
         let verb = field(action, "action");
         let mut elements = vec![];
@@ -409,7 +413,7 @@ impl Host {
             "/memory"=>{
                 if !self.live_local().permissions.memory{return Ok("长期记忆功能暂未启用。".into())}
                 if r.chat_type!="p2p"{return Ok("长期记忆只在私聊中可用，请私聊机器人发送 /memory。".into())}
-                if self.queue.owner()!="local"{return Ok("长期记忆属于网页账号，请先私聊发送 /bind 绑定账号后再使用 /memory。".into())}
+                if self.runs.queue.owner()!="local"{return Ok("长期记忆属于网页账号，请先私聊发送 /bind 绑定账号后再使用 /memory。".into())}
                 self.memory_card(r,&Value::Null)?
             },
             "/menu"=>menu(r),
@@ -479,7 +483,7 @@ impl Host {
             // it here or redirect an old card to the current /use selection.
             return h.question_action(&route, &id, &v["action"]).await.map(Some);
         }
-        if !h.queue.take_channel_command(&route)? {
+        if !h.runs.queue.take_channel_command(&route)? {
             return Ok(None);
         }
         route.source_id = id;

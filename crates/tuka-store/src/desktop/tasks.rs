@@ -6,14 +6,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-fn agent(tool: &str) -> Option<&'static str> {
-    match tool {
-        "coding_agent" => Some("tuka_coding_subagent"),
-        "browser_agent" => Some("tuka_browser_subagent"),
-        "computer_agent" => Some("tuka_computer_subagent"),
-        _ => None,
-    }
-}
+use crate::task_contract::{
+    AwaitReceipt, CHILDREN, DeliveryRef, TaskStartReceipt, child_name as agent,
+};
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -34,10 +29,19 @@ pub(crate) fn index_children(
         IFNULL((SELECT id FROM events e WHERE e.app_name=s.app_name AND e.user_id=s.user_id AND e.session_id=s.id ORDER BY timestamp DESC,id DESC LIMIT 1),'')
         FROM sessions s JOIN scopes p ON p.session=json_extract(s.state,'$.subagent_run.parent_session_id')
         AND p.user=s.user_id AND p.app=?1 AND p.agent=?3 JOIN lanes l ON l.scope=p.id
-        WHERE s.user_id=?2 AND s.app_name IN ('tuka_coding_subagent','tuka_browser_subagent','tuka_computer_subagent')
+        WHERE s.user_id=?2 AND s.app_name IN (?4,?5,?6)
         AND IFNULL(json_extract(s.state,'$.subagent_run.parent_app_name'),?1)=?1
         AND json_extract(s.state,'$.subagent_run.parent_user_id')=?2").map_err(database)?;
-    let mut rows = stmt.query(params![app, user, primary]).map_err(database)?;
+    let mut rows = stmt
+        .query(params![
+            app,
+            user,
+            primary,
+            CHILDREN[0].1,
+            CHILDREN[1].1,
+            CHILDREN[2].1
+        ])
+        .map_err(database)?;
     while let Some(row) = rows.next().map_err(database)? {
         let name: String = row.get(0).map_err(database)?;
         let sid: String = row.get(1).map_err(database)?;
@@ -129,6 +133,9 @@ pub struct TaskHistory {
     pub children: Vec<Value>,
     pub removed: Vec<String>,
 }
+mod history;
+pub use history::SavedTask;
+
 fn first_input(db: &Connection, s: &Scope) -> Result<Option<String>> {
     db.query_row("SELECT id FROM events WHERE app_name=? AND user_id=? AND session_id=? AND author='user'
         AND IFNULL(partial,0)=0 AND IFNULL(branch,'')='' AND IFNULL(isolation_scope,'')='' AND invocation_id NOT LIKE 'metadata-%'
@@ -325,7 +332,7 @@ fn child(
         .optional()
         .map_err(database)?;
     let mut state = match raw.as_deref() {
-        Some(raw) => decode(&raw)?,
+        Some(raw) => decode(raw)?,
         None => json!({}),
     };
     let meta = &mut state["subagent_run"];
@@ -614,15 +621,11 @@ pub(crate) fn acknowledge(tx: &Transaction<'_>, scope: i64, entry: &Entry) -> Re
                 let Ok(value) = serde_json::from_str::<Value>(&r.body) else {
                     continue;
                 };
-                if value["background"] == true
-                    && let Some(task) = value["task_id"].as_str()
-                {
-                    receipts.push((task.to_owned(), r.name.as_str(), r.id.0.as_str()));
+                if let Some(start) = TaskStartReceipt::read(&value) {
+                    receipts.push((start.task_id.into_owned(), r.name.as_str(), r.id.0.as_str()));
                 }
-                if r.name == "await_task"
-                    && let Some(ids) = value["notice_ids"].as_array()
-                {
-                    waits.extend(ids.iter().cloned())
+                if r.name == "await_task" {
+                    waits.extend_from_slice(AwaitReceipt::read(&value).notice_ids());
                 }
             }
             if receipts.is_empty() && waits.is_empty() {
@@ -658,25 +661,19 @@ pub(crate) fn acknowledge(tx: &Transaction<'_>, scope: i64, entry: &Entry) -> Re
             }
         }
         for (i, note) in context.iter().enumerate() {
-            if note.source != "tuka_async_delivery" {
+            let Some(meta) = DeliveryRef::read(note) else {
                 continue;
+            };
+            if meta.tasks().any(|id| id == task) && !meta.checkpoint().is_empty() {
+                v["Checkpoint"] = json!(meta.checkpoint());
+                dirty = true;
             }
-            let m = &note.metadata;
-            let has = |key: &str| m[key].as_array().is_some_and(|a| a.contains(&json!(task)));
-            if has("tasks") && !field(m, "checkpoint").is_empty() {
-                v["Checkpoint"] = m["checkpoint"].clone();
-                dirty = true
-            }
-            if has("reminded_tasks") {
-                v["remindedInput"] = m["reminded_input"].clone();
-                dirty = true
+            if meta.reminded().any(|id| id == task) {
+                v["remindedInput"] = meta.reminder_value().clone();
+                dirty = true;
             }
             for n in v["Notices"].as_array_mut().into_iter().flatten() {
-                if n["acked"] == true
-                    || !m["tuka_async_delivery"]
-                        .as_array()
-                        .is_some_and(|a| a.contains(&n["id"]))
-                {
+                if n["acked"] == true || !meta.notices().contains(&n["id"]) {
                     continue;
                 }
                 n["delivery"] = json!(format!("async-{}-{i}", entry.id.0));
@@ -702,4 +699,37 @@ pub(crate) fn acknowledge(tx: &Transaction<'_>, scope: i64, entry: &Entry) -> Re
         save(tx, scope, &owner, &body, &hash)?
     }
     Ok(())
+}
+
+#[test]
+fn public_fingerprints_preserve_argument_order_escaping_and_omitted_defaults() {
+    // SHA-256 of the original public JSON, including Go's HTML escaping.
+    for (tool, args, expected) in [
+        (
+            "shell",
+            json!({"working_directory":"","command":"a < b && c > d","background":true}),
+            "e7527bf07c6c94314e5f1949a11c867aae3777053812225de8050d94f0623919",
+        ),
+        (
+            "coding_agent",
+            json!({"scope_paths":[],"verify_commands":["test"],"plan_revision":3,"background":false,"task":"work"}),
+            "2d468a834a5157aef360eed5eca435f37d2c542ddaecd0c5325383453b395f6b",
+        ),
+        (
+            "browser_agent",
+            json!({"profile":"local","headed":false,"close_after":false,"require_live":true,"task":"open","url":"about:blank"}),
+            "228e627ad0af6e3a689d8a1583c9c5d3b0e2d9ab3720b88f092c7e66636e89b6",
+        ),
+        (
+            "computer_agent",
+            json!({"window_id":42,"title":"x","app":"app","task":"inspect","background":true}),
+            "53dc1878198d23441126708a924c7635797f679cc0fea7532f393479d5b15625",
+        ),
+    ] {
+        assert_eq!(fingerprint(tool, &args).unwrap(), expected, "{tool}");
+    }
+    assert!(matches!(
+        fingerprint("unknown", &json!({})),
+        Err(Error::Input)
+    ));
 }

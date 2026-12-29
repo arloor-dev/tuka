@@ -87,9 +87,24 @@ pub trait Tool: Send + Sync {
     fn committed(&self, _run: &RunContext<'_>, _anchor: &MessageId, _output: &Output) {}
 }
 
+pub(crate) struct CompletedTool {
+    pub output: Output,
+    pub outcome: Outcome,
+    pub files: Vec<crate::FileChange>,
+}
+
+/// Local scheduling only. This is never serialized into a tool definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchClass {
+    Parallel,
+    Serial,
+    /// Dispatch the first interaction before slower siblings, on its own.
+    InteractiveFirst,
+}
+
 struct Handler {
     access: Access,
-    parallel: bool,
+    dispatch: DispatchClass,
     tool: Arc<dyn Tool>,
 }
 
@@ -109,6 +124,21 @@ impl Registry {
         parallel: bool,
         tool: Arc<dyn Tool>,
     ) -> Result<()> {
+        let dispatch = if parallel {
+            DispatchClass::Parallel
+        } else {
+            DispatchClass::Serial
+        };
+        self.register_with_dispatch(definition, access, dispatch, tool)
+    }
+
+    pub fn register_with_dispatch(
+        &mut self,
+        definition: Definition,
+        access: Access,
+        dispatch: DispatchClass,
+        tool: Arc<dyn Tool>,
+    ) -> Result<()> {
         if definition.name.trim().is_empty()
             || definition.name.contains('\0')
             || !definition.parameters.is_object()
@@ -120,7 +150,7 @@ impl Registry {
             definition.name.clone(),
             Handler {
                 access,
-                parallel,
+                dispatch,
                 tool,
             },
         );
@@ -130,8 +160,10 @@ impl Registry {
     pub fn definitions(&self) -> &[Definition] {
         &self.definitions
     }
-    pub(crate) fn parallel(&self, name: &str) -> bool {
-        self.handlers.get(name).is_some_and(|h| h.parallel)
+    pub(crate) fn dispatch(&self, name: &str) -> DispatchClass {
+        self.handlers
+            .get(name)
+            .map_or(DispatchClass::Serial, |h| h.dispatch)
     }
 
     pub(crate) fn confirm(
@@ -158,7 +190,7 @@ impl Registry {
         policy: &dyn Policy,
         hooks: &[Arc<dyn Hook>],
         interrupted: &AtomicBool,
-    ) -> (Output, Outcome, Vec<crate::FileChange>) {
+    ) -> CompletedTool {
         let ToolContext { run, call, .. } = context;
         for hook in hooks {
             observe(hook.as_ref(), run, &Signal::ToolStarted(call));
@@ -210,6 +242,10 @@ impl Registry {
                 &Signal::ToolFinished(&output, result.outcome),
             );
         }
-        (output, result.outcome, result.files)
+        CompletedTool {
+            output,
+            outcome: result.outcome,
+            files: result.files,
+        }
     }
 }

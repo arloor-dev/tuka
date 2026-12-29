@@ -1,9 +1,10 @@
-//! Interchange for **offline, checkpointed** Tuka session snapshots. Never
-//! acquires a write handle on the source. Full rows remain opaque on copy,
+//! Public record adapters and offline archive interchange. Archive reads
+//! never open the source for writing. Full rows remain opaque on copy,
 //! including provider extensions, control events, timestamps and metadata.
 //! Channel state, delivery queues and global user/app state are out of scope.
 mod content;
 mod continuation;
+pub(crate) mod handoff;
 pub(crate) mod interchange;
 mod projection;
 use crate::{Key, database, db};
@@ -14,6 +15,30 @@ use rusqlite::{OptionalExtension, params, params_from_iter, types::Value as Fiel
 use serde_json::Value;
 use std::{fs, path::Path};
 use tuka_runtime::{Error, Result, Scope};
+
+/// A desktop handoff can retain its prior snapshot even if current
+/// workspace files have changed. Do not fall through to a native document.
+pub(crate) struct FrozenContext(&'static str);
+impl FrozenContext {
+    pub fn for_key(key: &str) -> Option<Self> {
+        match key {
+            "calendar.saved" => Some(Self("$._tukeCalendarContextV1")),
+            "workspace.saved" => Some(Self("$._tukeWorkspaceContextV1")),
+            _ => None,
+        }
+    }
+    pub fn read(
+        self,
+        conn: &rusqlite::Connection,
+        scope: &Scope,
+        id: i64,
+    ) -> Result<Option<tuka_runtime::Document>> {
+        conn.query_row("SELECT CAST(json_extract(state,?1) AS BLOB) FROM sessions WHERE app_name=?2 AND user_id=?3 AND id=?4
+                AND json_type(state,?1)='text' AND length(json_extract(state,?1))>0
+                AND EXISTS(SELECT 1 FROM tuka_history WHERE scope=?5 AND imported>0)",params![self.0,scope.app,scope.user,scope.session,id],
+                |r|Ok(tuka_runtime::Document{revision:1,body:r.get(0)?})).optional().map_err(database)
+    }
+}
 
 pub(super) const SESSION: &str = "app_name,user_id,id,state,create_time,update_time";
 pub(super) const EVENT: &str = "id,app_name,user_id,session_id,invocation_id,author,actions,long_running_tool_ids_json,routes_json,output_json,node_info_json,requested_input_json,branch,isolation_scope,timestamp,content,grounding_metadata,custom_metadata,usage_metadata,citation_metadata,input_transcription,output_transcription,cache_metadata,partial,turn_complete,error_code,error_message,interrupted";

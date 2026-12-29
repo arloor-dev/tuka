@@ -13,6 +13,7 @@ pub(super) async fn list(State(h): App, Path(sid): Path<String>) -> Reply {
     h.lookup_lane(&sid)?;
     let model = h.connection_name(&sid)?;
     let chats = h
+        .runs
         .queue
         .branches(&sid)?
         .into_iter()
@@ -42,7 +43,7 @@ pub(super) async fn create(
     };
     let mut cmd = Command::fresh("fork");
     if !input.operation_id.is_empty() {
-        if !h.queue.shared_runs() {
+        if !h.runs.queue.shared_runs() {
             return Err(Failure::disabled());
         }
         cmd.operation_id = input.operation_id;
@@ -52,15 +53,16 @@ pub(super) async fn create(
         cmd.history_epoch = input.history_epoch.unwrap_or(lane.epoch);
     }
     cmd.expected_revision = input.expected_revision.unwrap_or(0);
-    let (id, new) = h.queue.fork(&sid, cmd, &input.title)?;
+    let (id, new) = h.runs.queue.fork(&sid, cmd, &input.title)?;
     let child = h
+        .runs
         .queue
         .branches(&sid)?
         .into_iter()
         .find(|s| s.lane.session == id)
         .ok_or(Error::Conflict)?;
     if new {
-        h.publish(
+        h.runs.publish(
             "side_chat_created",
             json!({"sessionId":id,"parentSessionId":sid,"title":child.title}),
         )

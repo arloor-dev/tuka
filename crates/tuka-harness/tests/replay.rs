@@ -150,3 +150,94 @@ fn late_real_result_replaces_only_an_abort() {
     assert_eq!(got.len(), 2);
     assert!(got[1].blocks == [output("a")]);
 }
+
+#[test]
+fn explicit_policy_only_changes_orphan_repair_and_preserves_ownership() {
+    let mut signed = call("reused");
+    signed.replay = Some(Replay {
+        version: 1,
+        provider: "first".into(),
+        bytes: vec![41],
+    });
+    let mut hidden = Block::from(Content::Reasoning("display".into()));
+    hidden.replay = signed.replay.clone();
+    let input = vec![
+        assistant(vec![hidden, signed]),
+        user(vec![output("reused")]),
+        assistant(vec![call("reused")]),
+        user(vec![output("reused")]),
+        user(vec![output("unknown")]),
+    ];
+    let bytes = serde_json::to_vec(&input).unwrap();
+    for owner in ["first", "second"] {
+        for policy in [ReplayPolicy::Standard, ReplayPolicy::RequireSignedCalls] {
+            let signed = policy == ReplayPolicy::RequireSignedCalls;
+            let got = replay_with_policy(&input, owner, policy).unwrap();
+            assert_eq!(got, replay(&input, owner, signed).unwrap());
+            assert_eq!(replay_with_policy(&got, owner, policy).unwrap(), got);
+            let parts = got.iter().flat_map(|m| &m.blocks);
+            assert_eq!(
+                parts.clone().filter(|b| b.replay.is_some()).count(),
+                if owner == "first" { 2 } else { 0 }
+            );
+            assert_eq!(
+                parts
+                    .clone()
+                    .filter(|b| matches!(b.content, Content::Call(_)))
+                    .count(),
+                if signed { 2 } else { 3 }
+            );
+            assert_eq!(
+                parts
+                    .clone()
+                    .filter(|b| matches!(b.content, Content::HistoricalResult(_)))
+                    .count(),
+                usize::from(signed)
+            );
+            assert_eq!(parts.filter(|b|matches!(&b.content,Content::Result(o) if o.id.0=="reused" && !o.aborted)).count(),2);
+            assert_eq!(bytes, serde_json::to_vec(&input).unwrap());
+        }
+    }
+}
+
+#[test]
+fn arguments_only_default_on_absence_or_null() {
+    assert_eq!(args_or_empty(None), json!({}));
+    assert_eq!(args_or_empty(Some(&json!(null))), json!({}));
+    for v in [
+        json!(false),
+        json!("bad"),
+        json!([1]),
+        json!({"n":9007199254740993_u64}),
+    ] {
+        assert_eq!(args_or_empty(Some(&v)), v);
+    }
+}
+
+#[test]
+fn untouched_history_reuses_storage_after_private_filtering() {
+    let mut private = Block::from(Content::Private);
+    private.replay = Some(Replay {
+        provider: "other".into(),
+        version: 1,
+        bytes: vec![1],
+    });
+    let input = vec![
+        assistant(vec![private.clone()]),
+        assistant(vec![]),
+        assistant(vec![call("id")]),
+        user(vec![output("id")]),
+    ];
+    let ptr = input.as_ptr();
+    let blocks = input[2].blocks.as_ptr();
+    let view = replay_owned(input, "here", ReplayPolicy::Standard).unwrap();
+    assert_eq!(view.len(), 2);
+    assert_eq!(ptr, view.as_ptr());
+    assert_eq!(blocks, view[0].blocks.as_ptr());
+    private.replay.as_mut().unwrap().version = 2;
+    let invalid = vec![assistant(vec![private])];
+    assert!(matches!(
+        replay_owned(invalid, "here", ReplayPolicy::RequireSignedCalls),
+        Err(tuka_harness::Error::Version)
+    ));
+}

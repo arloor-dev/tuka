@@ -71,14 +71,14 @@ impl Host {
             if t["enabled"] == true {
                 match Config::read(c).and_then(|cfg| Ok((cfg.identity.tls()?, cfg))) {
                     Ok((tls, cfg)) => {
-                        let cancel = self.shutdown.child_token();
+                        let cancel = self.runs.shared.shutdown.child_token();
                         *current = Some(Running {
                             revision,
                             cancel: cancel.clone(),
                         });
                         status["tunnel"]["state"] = json!("connecting");
                         let owner = self.clone();
-                        self.workers.spawn(async move {
+                        self.runs.shared.workers.spawn(async move {
                             tokio::select! {
                                 biased;
                                 _=cancel.cancelled()=>(),
@@ -95,7 +95,7 @@ impl Host {
             }
         }
         *view = status.clone();
-        self.publish("remote_status", status);
+        self.runs.publish("remote_status", status);
     }
     fn report_tunnel(&self, cancel: &CancellationToken, state: &str, error: Option<Failure>) {
         let mut view = self.remote.status.write().unwrap();
@@ -114,7 +114,7 @@ impl Host {
             t["connectedAt"] =
                 json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         }
-        self.publish("remote_status", view.clone());
+        self.runs.publish("remote_status", view.clone());
     }
     async fn supervise(
         self: &Arc<Self>,

@@ -62,7 +62,7 @@ pub fn encode(cfg: &Config, req: &Request<'_>, estimate: bool) -> Result<Value> 
                         || native["name"] != call.name
                         || serde_json::from_str::<Value>(&call.arguments)
                             .map_err(|_| Error::Protocol)?
-                            != tuka_runtime::gemini_args(native)
+                            != tuka_runtime::message::args_or_empty(native.get("args"))
                     {
                         return Err(Error::Conflict);
                     }

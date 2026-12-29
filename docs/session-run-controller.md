@@ -33,7 +33,7 @@ sequenceDiagram
 
 客户端消息从队列进入执行时，运行快照的 `active.itemId` 对应提交回执中的 `itemId`。输入写入历史后，`active.committedEventId` 给出正式消息 ID。两者都匹配时可以在 SSE 确认前更新临时气泡。旧版本缺少这些可选字段时，继续用事件流或历史确认。
 
-代码入口：[客户端协议](../crates/tukad-rs/src/api/control.rs) · [派发与答题恢复](../crates/tukad-rs/src/worker.rs) · [输入与事件同事务登记](../crates/tuka-store/src/lib.rs) · [人工核对接口](../crates/tukad-rs/src/api/recovery.rs)。
+代码入口：[客户端协议](../crates/tukad-rs/src/api/control.rs) · [宿主与渠道](../crates/tukad-rs/src/worker.rs) · [派发、答题与结算](../crates/tukad-rs/src/run/coordinator.rs) · [运行事件](../crates/tukad-rs/src/run/events.rs) · [输入与事件同事务登记](../crates/tuka-store/src/lib.rs) · [人工核对接口](../crates/tukad-rs/src/api/recovery.rs)。
 
 ## 启用与回退
 
@@ -46,7 +46,11 @@ sequenceDiagram
 
 [产品存储](../crates/tuka-store/src/desktop.rs)在恢复前取得 `database.lock` 与 `tuka.db.runner.lock`，防止其他写入者或历史调度器接管同一目录。进程内按会话分配 `Slot`，主聊与各侧聊分别调度。
 
-[Host::kick](../crates/tukad-rs/src/worker.rs) 检查队列是否可派发，用 `scheduled` 避免为同一会话重复安排等待者。`drain` 持有本会话的执行权，普通输入取得执行名额后再由 [Queue::claim](../crates/tuka-store/src/queue.rs) 领取。模型和工具 I/O 不持有 SQL 写事务。`finish_run` 结算当前尝试后，Worker 再检查队列，不靠客户端收到终帧触发。
+[RunCoordinator](../crates/tukad-rs/src/run/coordinator.rs) 为每个所有者维护独立的队列、[Slot 表](../crates/tukad-rs/src/run/slot.rs)和通知流。不同所有者可以使用相同会话 ID。整个进程共享 16 个执行名额、后台工作跟踪、关闭信号和启动 ID。模型和工具 I/O 期间不持有 SQL 写事务。
+
+[Host::kick](../crates/tukad-rs/src/worker.rs) 通过协调器的 `reserve_waiter` 检查可派发性并去重。同一会话的 `drain` 持有执行权。普通输入取得名额后才调用 [Queue::claim](../crates/tuka-store/src/queue.rs)，等待名额时仍可暂停、移除。已经预约的旧接口运行、答题续跑和手动压缩先开流、登记取消，再等待名额。[Turn 接纳](../crates/tukad-rs/src/run/turn.rs)仅从已受理的输入和持久来源恢复授权。
+
+`finish_run` 先在独立事务中结算，随后 `Tape.finish` 写入终帧，更新会话状态和问题通知，发布 `run_finished` 后才派发下一轮。控制请求只等待收尾通知，运行中可立即得到忙状态。客户端断线不会触发取消或阻止出队。
 
 下表是桌面兼容库的[运行记录](../crates/tuka-store/src/desktop/run.sql)，与 Runtime 的事件修订号、进程内的 SSE 游标分开理解。
 

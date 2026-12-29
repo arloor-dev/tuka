@@ -102,14 +102,15 @@ fn parse(questions: &[Question], text: &str) -> Result<Resolution> {
 }
 impl Host {
     pub(super) fn channel_current(&self, r: &Route, key: &str) -> Result<String> {
-        if let Some(sid) = self.queue.selected_channel(r.platform, key)? {
-            match self.queue.source(&sid) {
+        if let Some(sid) = self.runs.queue.selected_channel(r.platform, key)? {
+            match self.runs.queue.source(&sid) {
                 Ok(p) if matches!(p.as_str(), "feishu" | "weixin" | "schedule") => return Ok(sid),
-                Ok(_) | Err(Error::Input) => self.queue.select_channel(r.platform, key, "")?,
+                Ok(_) | Err(Error::Input) => self.runs.queue.select_channel(r.platform, key, "")?,
                 Err(e) => return Err(e),
             }
         }
         if let Some(entry) = self
+            .runs
             .queue
             .list_channels(
                 Query {
@@ -120,7 +121,8 @@ impl Host {
             )?
             .first()
         {
-            self.queue
+            self.runs
+                .queue
                 .select_channel(r.platform, key, &entry.position.id)?;
             return Ok(entry.position.id.clone());
         }
@@ -137,6 +139,7 @@ impl Host {
             input["model"] = json!(self.profiles().default)
         }
         let q = self
+            .runs
             .queue
             .clone()
             .with_mcp_authority(None)
@@ -145,7 +148,7 @@ impl Host {
             Ok(Some(v)) => v,
             Ok(None) => return Ok(String::new()),
             Err(Error::Engine(tuka_runtime::KernelError::Overloaded)) => {
-                self.queue.take_channel_command(r)?;
+                self.runs.queue.take_channel_command(r)?;
                 return Ok("待发队列已满，请稍后重试。".into());
             }
             Err(e) => return Err(e),
@@ -174,7 +177,7 @@ impl Host {
         if text.is_empty() || sid.is_empty() {
             return Ok(None);
         }
-        let lane = self.queue.lane(sid)?;
+        let lane = self.runs.queue.lane(sid)?;
         if !lane.waiting_channel().is_some_and(|x| x.matches(r)) {
             return Ok(None);
         }
@@ -211,7 +214,7 @@ impl Host {
             }
             .into());
         }
-        let lane = self.queue.lane(sid)?;
+        let lane = self.runs.queue.lane(sid)?;
         let mut command = Command::fresh(cmd.trim_start_matches('/'));
         command.history_epoch = lane.epoch;
         command.expected_revision = lane.revision;
@@ -223,12 +226,12 @@ impl Host {
                     Err("not_paused") => return Ok("队列未暂停。".into()),
                     Err(reason) => return Ok(format!("{} 可用 /new 开启新会话。", pause(reason))),
                 }
-                self.queue.act(sid, command)?;
+                self.runs.queue.act(sid, command)?;
                 self.kick(sid)?;
                 Ok("已恢复待发队列。".into())
             }
             ("/queue", [clear]) if clear.eq_ignore_ascii_case("clear") => {
-                let n = self.queue.clear_channel(sid, r)?;
+                let n = self.runs.queue.clear_channel(sid, r)?;
                 self.kick(sid)?;
                 Ok(format!("已清除本渠道的 {n} 条待发消息。"))
             }
@@ -258,13 +261,13 @@ impl Host {
                 Ok(out)
             }
             ("/stop", _) => {
-                let slot = self.slot(sid)?;
+                let slot = self.runs.slot(sid)?;
                 if let Some(f) = lane.active.as_ref() {
                     if !f.channel().is_some_and(|x| x.matches(r)) {
                         return Ok(OTHER.into());
                     }
                     command.target_run_id = f.run.0.clone();
-                    let rec = self.queue.act(sid, command)?;
+                    let rec = self.runs.queue.act(sid, command)?;
                     slot.cancel(&rec.run_id)?;
                 } else if let Some(target) = lane.question() {
                     if !lane.waiting_channel().is_some_and(|x| x.matches(r)) {
@@ -296,18 +299,19 @@ impl Host {
         model: &str,
     ) -> Result<(String, bool)> {
         let out = self
+            .runs
             .queue
             .clone()
             .with_fallback_roots(&self.live_local().sources.roots)
             .channel_placeholder(r.platform, key, sid, model)?;
-        self.publish(
+        self.runs.publish(
             "session_updated",
             json!({"sessionId":out.0,"model":model,"source":r.platform.name()}),
         );
         Ok(out)
     }
     fn list_channels(&self, key: &str, sid: &str) -> Result<String> {
-        let rows = self.queue.list_channels(
+        let rows = self.runs.queue.list_channels(
             Query {
                 limit: 8,
                 ..Default::default()
@@ -375,15 +379,15 @@ impl Host {
             return Ok("未找到该会话，请发送 /sessions 查看可切换的会话。".into());
         }
         if !matches!(
-            self.queue.source(&id).as_deref(),
+            self.runs.queue.source(&id).as_deref(),
             Ok("feishu" | "weixin" | "schedule")
         ) {
             return Ok("只能切换到飞书、微信或定时任务会话，请发送 /sessions 查看。".into());
         }
-        self.queue.select_channel(r.platform, key, &id)?;
+        self.runs.queue.select_channel(r.platform, key, &id)?;
         Ok(format!(
             "已切换到：{}\nSession ID：{id}",
-            self.queue.title(&id)?
+            self.runs.queue.title(&id)?
         ))
     }
     pub(super) async fn channel_model(
@@ -457,8 +461,9 @@ impl Host {
         if !local.permissions.memory {
             return Ok("长期记忆功能暂未启用。".into());
         }
-        let m = tuka_agent::memory::Memory::new(&self.queue.scope("notes"), self.store.clone())
-            .with_directory(local.notebook, true);
+        let m =
+            tuka_agent::memory::Memory::new(&self.runs.queue.scope("notes"), self.store.clone())
+                .with_directory(local.notebook, true);
         if args.is_empty() || args.len() == 1 && args[0].eq_ignore_ascii_case("list") {
             let page = m.page("", 10)?;
             let Some(notes) = page["notes"].as_array().filter(|n| !n.is_empty()) else {
@@ -521,7 +526,7 @@ impl Host {
         ) {
             return self.answer_text(r, sid, body).await;
         }
-        if !self.queue.take_channel_command(r)? {
+        if !self.runs.queue.take_channel_command(r)? {
             return Ok(Some(String::new()));
         }
         let reply=match cmd{
@@ -535,7 +540,7 @@ impl Host {
             "/sessions"=>self.list_channels(key,sid)?,
             "/plan"=>"飞书、微信和定时任务会话不支持 Plan 模式。需要方案时可直接要求文字回复，或在桌面端新建普通会话。".into(),
             "/use"=>self.switch_channel(r,key,&args)?,
-            "/model"=>self.channel_model(r,key,sid,&args,self.queue.weixin()?.is_some_and(|a|a.id==r.account&&a.peer==r.peer)).await?,
+            "/model"=>self.channel_model(r,key,sid,&args,self.runs.queue.weixin()?.is_some_and(|a|a.id==r.account&&a.peer==r.peer)).await?,
             _=>self.channel_memory(&args)?,
         };
         Ok(Some(reply))

@@ -106,6 +106,9 @@ pub(super) struct Job {
 }
 
 impl Job {
+    fn external(&self) -> Result<bool> {
+        tuka_store::task_contract::is_external(&self.view.tool).ok_or(Error::Conflict)
+    }
     pub fn notice(&self) -> &str {
         self.saved
             .as_ref()
@@ -128,62 +131,6 @@ impl Job {
             return info.path(stream == "stderr").to_owned();
         }
         format!("tuka-task://{}/{stream}", self.view.task_id.0)
-    }
-    pub fn receipt(&self) -> Value {
-        let mut value = json!({
-            "task_id":self.view.task_id,
-            "status":self.view.status,"background":true,"completed":false,"reason":"background",
-            "elapsed_ms":self.elapsed(),"revision":self.view.revision
-        });
-        if self.view.tool == "shell" {
-            value["stdout_path"] = json!(self.log_path("stdout"));
-            value["stderr_path"] = json!(self.log_path("stderr"));
-            value["stdout_bytes"] = json!(self.view.stdout_bytes);
-            value["stderr_bytes"] = json!(self.view.stderr_bytes);
-        } else {
-            value["subagent_session_id"] = json!(self.view.task_id);
-        }
-        if self.view.step > 0 {
-            value["step"] = json!(self.view.step);
-        }
-        if !self.view.action.is_empty() {
-            value["action"] = json!(self.view.action);
-        }
-        value
-    }
-    pub fn update(&self) -> Value {
-        let v = &self.view;
-        let completed = !self.active();
-        let mut result = self
-            .client_report
-            .clone()
-            .or_else(|| self.result.clone())
-            .unwrap_or_else(|| json!({}));
-        result["task_id"] = json!(v.task_id);
-        result["subagent_session_id"] = json!(v.task_id);
-        result["status"] = json!(v.status);
-        result["background"] = json!(true);
-        result["completed"] = json!(completed);
-        result["revision"] = json!(v.revision);
-        if v.output_expired {
-            result["output_expired"] = json!(true);
-        }
-        if !v.stop_reason.is_empty() && v.stop_reason != "completed" {
-            result["partial"] = json!(true);
-            result["stop_reason"] = json!(v.stop_reason);
-        }
-        if !v.action.is_empty() {
-            result["action"] = json!(v.action);
-        }
-        if v.step > 0 {
-            result["steps"] = json!(v.step);
-        }
-        if !v.usage.is_null() {
-            result["usage"] = v.usage.clone();
-        }
-        json!({"sessionId":v.session_id,"invocationId":v.invocation_id,"callId":v.call_id,
-             "tool":v.tool,"taskId":v.task_id,"subagentSessionId":v.task_id,
-             "status":v.status,"completed":completed,"revision":v.revision,"result":result})
     }
     pub fn payload(&mut self, caller: &Caller) -> Value {
         let mut row = json!({"task_id":self.view.task_id,"tool":self.view.tool,"status":self.view.status,"elapsed_ms":self.elapsed(),"revision":self.view.revision});
@@ -275,10 +222,10 @@ impl State {
             }
         }
         for (id, job) in &state.jobs {
-            let groups = match job.view.tool.as_str() {
-                "shell" | "browser_agent" | "computer_agent" => &state.commands,
-                "coding_agent" => &state.groups,
-                _ => return Err(Error::Conflict),
+            let groups = if job.external()? {
+                &state.commands
+            } else {
+                &state.groups
             };
             let terminal = if job.saved.is_some() {
                 true
@@ -466,7 +413,7 @@ impl State {
     }
     pub fn begin(&mut self, id: &TaskId) -> Result<()> {
         let job = self.jobs.get_mut(id).ok_or(Error::Conflict)?;
-        let groups = if job.view.tool != "coding_agent" {
+        let groups = if job.external()? {
             &mut self.commands
         } else {
             &mut self.groups
@@ -484,7 +431,7 @@ impl State {
         if !job.active() {
             return Err(Error::Conflict);
         }
-        let groups = if job.view.tool != "coding_agent" {
+        let groups = if job.external()? {
             &mut self.commands
         } else {
             &mut self.groups
@@ -545,71 +492,14 @@ impl State {
         job.view.revision += 1;
         job.view.finished_at = Some(now());
         job.view.action.clear();
-        match report {
-            Ok(Completed::Control(r)) => {
-                job.view.summary = r.body["summary"].as_str().unwrap_or_default().to_owned();
-                job.view.usage = crate::report::usage(usage);
-                let mut detail = r.body.clone();
-                if let Some(progress) = job.client_report.take() {
-                    for key in ["step_records", "compaction"] {
-                        if let Some(v) = progress.get(key)
-                            && detail.get(key).is_none()
-                        {
-                            detail[key] = v.clone()
-                        }
-                    }
-                }
-                detail["usage"] = job.view.usage.clone();
-                job.client_report = Some(detail);
-                let mut result = r.body;
-                if let Some(obj) = result.as_object_mut() {
-                    for k in [
-                        "steps",
-                        "step",
-                        "action",
-                        "step_records",
-                        "verification",
-                        "usage",
-                        "compaction",
-                        "run_id",
-                        "subagent_app_name",
-                        "subagent_session_id",
-                        "model",
-                        "trace_path",
-                        "profile",
-                        "mode",
-                        "browser",
-                        "platform",
-                        "screenshots",
-                    ] {
-                        obj.remove(k);
-                    }
-                }
-                job.result = Some(result)
-            }
-            Ok(Completed::Coding(r)) => {
-                job.client_report = Some(serde_json::to_value(&r).map_err(|_| Error::Storage)?);
-                job.result = Some(r.for_parent());
-                job.view.summary = r.summary;
-                job.view.usage = r.usage;
-            }
-            Ok(Completed::Shell(v)) => {
-                job.view.exit_code = v["exit_code"].as_i64();
-                job.result = Some(v)
-            }
-            Err(_) => {
-                let v = job.result.get_or_insert_with(|| json!({"partial":true}));
-                v["stop_reason"] = json!(job.view.stop_reason);
-            }
-        }
-        Ok(())
+        job.project_report(report, usage)
     }
     pub fn acknowledge(&mut self, caller: &Caller) -> Result<()> {
         for (id, job) in &mut self.jobs {
             if job.claim.as_ref() != Some(caller) {
                 continue;
             }
-            let groups = if job.view.tool != "coding_agent" {
+            let groups = if job.external()? {
                 &mut self.commands
             } else {
                 &mut self.groups
