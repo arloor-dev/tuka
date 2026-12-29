@@ -98,6 +98,7 @@ pub enum MemoryDocState {
     Empty,
     Loading {
         entry: MemoryEntryView,
+        edit_on_load: bool,
     },
     LoadError {
         entry: MemoryEntryView,
@@ -217,7 +218,7 @@ impl MemoryWorkspaceState {
     pub fn active_path(&self) -> Option<&str> {
         match &self.doc {
             MemoryDocState::Empty => None,
-            MemoryDocState::Loading { entry }
+            MemoryDocState::Loading { entry, .. }
             | MemoryDocState::LoadError { entry, .. }
             | MemoryDocState::Viewing { entry, .. } => Some(entry.path.as_str()),
             MemoryDocState::Editing {
@@ -229,6 +230,10 @@ impl MemoryWorkspaceState {
                 ..
             } => None,
         }
+    }
+
+    pub fn edit_on_load(&self, path: &str) -> bool {
+        matches!(&self.doc, MemoryDocState::Loading { entry, edit_on_load: true } if entry.path == path)
     }
 
     // A list refresh can update entry metadata while the open document still
@@ -414,7 +419,7 @@ impl MemoryWorkspaceState {
 
     pub fn sync_entry_metadata(&mut self, updated: &MemoryEntryView) {
         match &mut self.doc {
-            MemoryDocState::Loading { entry }
+            MemoryDocState::Loading { entry, .. }
             | MemoryDocState::LoadError { entry, .. }
             | MemoryDocState::Viewing { entry, .. }
                 if entry.path == updated.path =>
@@ -894,7 +899,7 @@ pub struct MemoryPanelCallbacks<T: 'static> {
     pub on_filter_category: MemoryCallback<T, String>,
     pub on_reset_filters: MemoryAction<T>,
     pub on_create: MemoryAction<T>,
-    pub on_start_edit: MemoryAction<T>,
+    pub on_start_edit: MemoryCallback<T, String>,
     pub on_cancel_edit: MemoryAction<T>,
     pub on_toggle_edit_preview: MemoryCallback<T, bool>,
     pub on_set_category: MemoryCallback<T, String>,
@@ -1616,7 +1621,7 @@ fn render_memory_row<T: 'static>(
             }),
     );
 
-    row.context_menu(memory_note_menu(entry, workspace, callbacks, cx))
+    row.context_menu(memory_note_menu(entry, workspace, callbacks, true, cx))
         .into_any_element()
 }
 
@@ -1624,9 +1629,11 @@ fn memory_note_menu<T: 'static>(
     entry: &MemoryEntryView,
     workspace: &MemoryWorkspaceState,
     callbacks: &MemoryPanelCallbacks<T>,
+    include_edit: bool,
     cx: &Context<T>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<T> {
     let app = cx.entity().downgrade();
+    let edit = callbacks.on_start_edit.clone();
     let copy_body = callbacks.on_copy_body.clone();
     let copy_path = callbacks.on_copy_path.clone();
     let delete = callbacks.on_delete.clone();
@@ -1652,17 +1659,20 @@ fn memory_note_menu<T: 'static>(
         let app = app.clone();
         let delete = delete.clone();
         let target = (path.clone(), revision.clone());
-        menu.item(item("复制正文", IconName::Copy, &copy_body))
-            .item(item("复制文件路径", IconName::File, &copy_path))
-            .separator()
-            .item(
-                PopupMenuItem::new("删除记忆")
-                    .icon(IconName::Trash)
-                    .disabled(saving || revision.is_empty())
-                    .on_click(move |_, window, cx| {
-                        let _ = app.update(cx, |this, cx| delete(this, target.clone(), window, cx));
-                    }),
-            )
+        menu.when(include_edit, |menu| {
+            menu.item(item("编辑", IconName::Pencil, &edit).disabled(saving))
+        })
+        .item(item("复制正文", IconName::Copy, &copy_body))
+        .item(item("复制文件路径", IconName::File, &copy_path))
+        .separator()
+        .item(
+            PopupMenuItem::new("删除记忆")
+                .icon(IconName::Trash)
+                .disabled(saving || revision.is_empty())
+                .on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| delete(this, target.clone(), window, cx));
+                }),
+        )
     }
 }
 
@@ -1705,7 +1715,7 @@ fn render_memory_detail<T: 'static>(
     }
     match &props.workspace.doc {
         MemoryDocState::Empty => render_empty_detail(props, callbacks, cx),
-        MemoryDocState::Loading { entry } => render_loading_detail(entry, props, cx),
+        MemoryDocState::Loading { entry, .. } => render_loading_detail(entry, props, cx),
         MemoryDocState::LoadError { entry, message } => {
             render_error_detail(entry, message, props, callbacks, cx)
         }
@@ -2003,6 +2013,7 @@ fn render_viewing_detail<T: 'static>(
     };
 
     let on_start_edit = callbacks.on_start_edit.clone();
+    let edit_path = entry.path.clone();
     let top_bar = h_flex()
         .h(px(46.))
         .flex_shrink_0()
@@ -2059,7 +2070,7 @@ fn render_viewing_detail<T: 'static>(
                         .label("编辑")
                         .disabled(props.workspace.saving)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            on_start_edit(this, window, cx);
+                            on_start_edit(this, edit_path.clone(), window, cx);
                         })),
                 )
                 .child(
@@ -2071,7 +2082,13 @@ fn render_viewing_detail<T: 'static>(
                         .small()
                         .icon(Icon::new(IconName::Ellipsis).small())
                         .disabled(props.workspace.saving)
-                        .dropdown_menu(memory_note_menu(entry, props.workspace, callbacks, cx)),
+                        .dropdown_menu(memory_note_menu(
+                            entry,
+                            props.workspace,
+                            callbacks,
+                            false,
+                            cx,
+                        )),
                 ),
         );
 
@@ -2922,6 +2939,25 @@ fn render_editing_detail<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_card_edit_is_scoped_to_the_loading_note() {
+        let mut workspace = MemoryWorkspaceState::new();
+        let entry: MemoryEntryView = serde_json::from_str(r#"{"path":"notes/b.md"}"#).unwrap();
+        workspace.doc = MemoryDocState::Loading {
+            entry: entry.clone(),
+            edit_on_load: true,
+        };
+        assert!(workspace.edit_on_load("notes/b.md"));
+        assert!(!workspace.edit_on_load("notes/a.md"));
+        workspace.doc = MemoryDocState::Loading {
+            entry,
+            edit_on_load: false,
+        };
+        assert!(!workspace.edit_on_load("notes/b.md"));
+        workspace.doc = MemoryDocState::Empty;
+        assert!(!workspace.edit_on_load("notes/b.md"));
+    }
 
     #[test]
     fn note_menu_only_reuses_the_target_saved_body_and_revision() {

@@ -18675,7 +18675,7 @@ impl TukaApp {
         }
         let next_path = self.memories[visible[next_pos]].path.clone();
         self.memory_workspace.list_scroll.scroll_to_item(next_pos);
-        self.select_memory(next_path, window, cx);
+        self.select_memory(next_path, false, window, cx);
     }
 
     fn copy_memory_body(&mut self, path: String, cx: &mut Context<Self>) {
@@ -18753,6 +18753,7 @@ impl TukaApp {
         if show_loading {
             self.memory_workspace.doc = MemoryDocState::Loading {
                 entry: entry.clone(),
+                edit_on_load: false,
             };
             self.memory_workspace.recompute_edit_metrics(&self.settings_inputs, cx);
             self.memory_workspace
@@ -18762,18 +18763,22 @@ impl TukaApp {
         }
         // Dispatch HTTP request on tokio immediately before hopping to ForegroundExecutor.
         let api = self.api.clone();
+        let generation = api.read_generation();
+        let handle = self.window_handle;
         let requested = path.clone();
         let task = self
             .rt
             .spawn(async move { api.read_memory_file(&requested).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            let mut edit = false;
             let _ = this.update(cx, |this, cx| {
-                if this.memory_request != request_id {
+                if this.memory_request != request_id || this.api.read_generation() != generation {
                     return;
                 }
                 match result {
                     Ok(Ok(file)) if file.path == path => {
+                        edit = this.memory_workspace.edit_on_load(&path);
                         let latest_entry = this
                             .memories
                             .iter()
@@ -18822,22 +18827,45 @@ impl TukaApp {
                     }
                 }
             });
+            if edit {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.memory_request == request_id
+                            && this.active_page == ActivePage::Settings
+                            && this.settings_tab == SettingsTab::Memory
+                            && this.settings.memory.enabled
+                            && this.memory_workspace.active_path() == Some(path.as_str())
+                        {
+                            this.start_edit_memory(window, cx);
+                        }
+                    });
+                });
+            }
         })
         .detach();
     }
 
-    fn select_memory(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_memory(
+        &mut self,
+        path: String,
+        edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.memory_workspace.saving {
             return;
         }
         if self.memory_workspace.active_path() == Some(path.as_str())
             && !matches!(self.memory_workspace.doc, MemoryDocState::LoadError { .. })
         {
+            if edit {
+                self.start_edit_memory(window, cx);
+            }
             return;
         }
         let target = path.clone();
         if self.confirm_discard(
-            move |this, window, cx| this.select_memory(target.clone(), window, cx),
+            move |this, window, cx| this.select_memory(target.clone(), edit, window, cx),
             cx,
         ) {
             return;
@@ -18846,6 +18874,9 @@ impl TukaApp {
             clear_memory_inputs(&self.settings_inputs, window, cx);
         }
         self.fetch_memory_file(path, true, cx);
+        if edit {
+            self.start_edit_memory(window, cx);
+        }
     }
 
     fn start_create_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -18888,7 +18919,15 @@ impl TukaApp {
         if self.memory_workspace.saving {
             return;
         }
-        let (entry, revision, form) = match &self.memory_workspace.doc {
+        let (entry, revision, form) = match &mut self.memory_workspace.doc {
+            MemoryDocState::Loading { edit_on_load, .. } => {
+                *edit_on_load = true;
+                return;
+            }
+            MemoryDocState::Editing { .. } => {
+                self.toggle_memory_edit_preview(false, window, cx);
+                return;
+            }
             MemoryDocState::Viewing {
                 entry,
                 revision,
@@ -18897,6 +18936,8 @@ impl TukaApp {
             } => (entry.clone(), revision.clone(), form.clone()),
             _ => return,
         };
+        // A background refresh must not replace the editor after typing starts.
+        self.memory_request = self.memory_request.wrapping_add(1);
         self.memory_workspace.category_draft = form.category.clone();
         self.memory_workspace.conflict_notice = None;
         self.memory_workspace.validation = None;
@@ -19794,7 +19835,7 @@ impl TukaApp {
                             this.open_in_finder(dir);
                         }),
                         on_select_entry: Rc::new(|this: &mut Self, path, window, cx| {
-                            this.select_memory(path, window, cx);
+                            this.select_memory(path, false, window, cx);
                         }),
                         on_step_selection: Rc::new(|this: &mut Self, delta, window, cx| {
                             this.step_memory_selection(delta, window, cx);
@@ -19816,8 +19857,8 @@ impl TukaApp {
                         on_create: Rc::new(|this: &mut Self, window, cx| {
                             this.start_create_memory(window, cx);
                         }),
-                        on_start_edit: Rc::new(|this: &mut Self, window, cx| {
-                            this.start_edit_memory(window, cx);
+                        on_start_edit: Rc::new(|this: &mut Self, path, window, cx| {
+                            this.select_memory(path, true, window, cx);
                         }),
                         on_cancel_edit: Rc::new(|this: &mut Self, window, cx| {
                             this.cancel_memory_edit(window, cx);
