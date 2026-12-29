@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::Mutex;
 mod cards;
 mod gateway;
-pub use cards::{Card, Target, images};
+pub use cards::{Card, CardReceipt, Target, images};
 pub use gateway::{Event, Reconnect, Socket};
 
 const BASE: &str = "https://open.feishu.cn";
@@ -127,7 +127,22 @@ impl Client {
             if let Some(body) = &payload {
                 r = r.json(body)
             }
-            match response(r).await.and_then(check) {
+            let res = r.send().await?;
+            // CardKit reports an active interaction as HTTP 400, not just
+            // as an application error in a successful HTTP response.
+            if res.status() == reqwest::StatusCode::BAD_REQUEST && path.starts_with("cardkit/") {
+                let body = read_body(res, 8 << 20).await?;
+                if let Ok(value) = serde_json::from_slice::<Value>(&body)
+                    && let Err(e @ Error::Api(_)) = check(value)
+                {
+                    return Err(e);
+                }
+                return Err(Error::Http(400));
+            }
+            let result = read(res, 8 << 20).await.and_then(|body| {
+                check(serde_json::from_slice(&body).map_err(|_| Error::Protocol)?)
+            });
+            match result {
                 Err(Error::Api(99991661 | 99991663 | 99991668) | Error::Http(401))
                     if attempt == 0 =>
                 {

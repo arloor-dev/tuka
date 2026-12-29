@@ -43,8 +43,11 @@ pub fn id(value: &Value, name: &str) -> String {
         _ => String::new(),
     }
 }
-async fn read(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+async fn read(response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     response.error_for_status_ref()?;
+    read_body(response, max).await
+}
+async fn read_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(Error::Size);
     }

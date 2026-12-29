@@ -416,6 +416,12 @@ impl Queue {
             Ok(removed)
         })
     }
+    pub fn delivery_receipt(&self, run: &RunId, dest: &str, part: usize) -> Result<Option<String>> {
+        self.store.reader()?.query_row(
+            "SELECT receipt FROM tuka_run_deliveries WHERE app=? AND user=? AND run=? AND destination=? AND part=? AND state='sent'",
+            params![self.app, self.user, run.0, dest, part], |r| r.get(0),
+        ).optional().map_err(database)
+    }
     pub fn delivery(
         &self,
         run: &RunId,

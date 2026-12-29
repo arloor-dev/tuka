@@ -1,6 +1,7 @@
 //! One observer per flight. Nothing below contributes to the model input,
 //! the durable transcript or the identity of the cached agent.
-use super::super::delivery::{failure, question};
+use super::super::delivery::failure;
+use super::questions::Prompt;
 use super::*;
 use std::time::Instant;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -12,6 +13,8 @@ enum Update {
     Delta(String),
     Reset,
     Response(String),
+    Resolved(String, &'static str),
+    Question(Prompt),
     Finish(Option<String>),
 }
 struct Feed(mpsc::UnboundedSender<Update>);
@@ -22,6 +25,20 @@ impl Hook for Feed {
                 Update::Delta(text.clone())
             }
             Signal::Preview(_, _, Preview::Reset) | Signal::ModelError(_, _) => Update::Reset,
+            Signal::Committed(entry)
+                if let Change::Resolved {
+                    target,
+                    kind_of_reply: tuka_runtime::ReplyKind::Answer,
+                    message,
+                } = &entry.change =>
+            {
+                let Some(Content::Result(out)) = message.blocks.first().map(|b| &b.content) else {
+                    return;
+                };
+                let skipped = serde_json::from_str::<Value>(&out.body)
+                    .is_ok_and(|v| v["status"] == "dismissed");
+                Update::Resolved(target.0.clone(), if skipped { "已跳过" } else { "已回答" })
+            }
             Signal::Committed(entry) => {
                 let Change::Model { message, .. } = &entry.change else {
                     return;
@@ -98,6 +115,7 @@ struct Stream {
     part: usize,
     body: String,
     committed: bool,
+    previous_question: Option<Prompt>,
     uploads: HashMap<String, Upload>,
 }
 impl Cards {
@@ -142,10 +160,14 @@ impl Cards {
             session: sid.into(),
         };
         address.check()?;
-        let destination = if f.kind == "resume" || f.kind == "answer" {
-            format!("feishu:resume:{}", h.session(sid)?.revision())
+        let (destination, previous_question) = if f.kind == "resume" || f.kind == "answer" {
+            let session = h.session(sid)?;
+            (
+                format!("feishu:resume:{}", session.revision()),
+                Prompt::from_session(&session).ok(),
+            )
         } else {
-            "feishu".into()
+            ("feishu".into(), None)
         };
         h.queue.delivery(&f.run, &destination, 0, None)?;
         let card = match timeout(Duration::from_secs(10), address.client.card(&first, &title)).await
@@ -174,6 +196,7 @@ impl Cards {
             part: 0,
             body: String::new(),
             committed: false,
+            previous_question,
             uploads: HashMap::new(),
         };
         let (tx, rx) = mpsc::unbounded_channel();
@@ -190,12 +213,12 @@ impl Cards {
         session: &Session,
         stop: &Stop,
     ) -> Result<()> {
-        let notice = match stop {
-            Stop::Waiting => Some(question(session)?.1),
-            Stop::Failed(e) => Some(failure(e).into()),
-            Stop::Complete => None,
+        let update = match stop {
+            Stop::Waiting => Update::Question(Prompt::from_session(session)?),
+            Stop::Failed(e) => Update::Finish(Some(failure(e).into())),
+            Stop::Complete => Update::Finish(None),
         };
-        let _ = self.feed.0.send(Update::Finish(notice));
+        let _ = self.feed.0.send(update);
         match timeout(Duration::from_secs(30), &mut self.done).await {
             Ok(Ok(r)) => r,
             _ => {
@@ -261,7 +284,7 @@ impl Stream {
         buf += &text[pos..];
         Ok(buf)
     }
-    async fn flush(&mut self, close: bool) -> Result<()> {
+    async fn flush(&mut self, close: bool, prompt: Option<&Prompt>) -> Result<()> {
         self.address.check()?;
         if self.card.is_none() {
             self.part += 1;
@@ -280,15 +303,30 @@ impl Stream {
         let full = self.markdown(close).await?;
         self.address.check()?;
         if close {
-            let card = self.card.take().ok_or(Error::Conflict)?;
-            let receipt = card.message.clone();
-            card.close(&full).await.map_err(|_| Error::Unresolved)?;
+            let mut card = self.card.take().ok_or(Error::Conflict)?;
+            let fallback = prompt.map(|q| q.fallback(&full));
+            card.close(fallback.as_deref().unwrap_or(&full))
+                .await
+                .map_err(|_| Error::Unresolved)?;
             self.address.host.queue.delivery(
                 &self.run,
                 &self.destination,
                 self.part,
-                Some(&receipt),
+                Some(&card.message),
             )?;
+            if let (Some(prompt), Some(route)) = (prompt, &self.address.route) {
+                self.address.check()?;
+                prompt
+                    .install(
+                        &self.address.host,
+                        &self.run,
+                        route,
+                        &self.address.session,
+                        card,
+                        &full,
+                    )
+                    .await?;
+            }
             self.body.clear();
             self.committed = false;
         } else if let Some(card) = &mut self.card {
@@ -303,12 +341,12 @@ impl Stream {
             match msg {
                 Update::Delta(s) => {
                     if self.committed {
-                        self.flush(true).await?;
+                        self.flush(true, None).await?;
                     }
                     pending += s.chars().count();
                     self.body += &s;
                     if pending >= 50 || last.elapsed() >= Duration::from_millis(100) {
-                        self.flush(false).await?;
+                        self.flush(false, None).await?;
                         pending = 0;
                         last = Instant::now();
                     }
@@ -324,15 +362,29 @@ impl Stream {
                         if s.is_empty() {
                             continue;
                         }
-                        self.flush(true).await?;
+                        self.flush(true, None).await?;
                     }
                     self.body = s;
                     self.committed = !self.body.is_empty();
                     pending = 0;
                     if self.committed {
-                        self.flush(false).await?;
+                        self.flush(false, None).await?;
                     }
                 }
+                Update::Resolved(request, status) => {
+                    if let Some(route) = &self.address.route
+                        && let Some(prompt) = self.previous_question.take()
+                        && prompt.request == request
+                    {
+                        self.address.host.finish_feishu_question(
+                            route,
+                            &self.run,
+                            &request,
+                            &prompt.summary(status),
+                        );
+                    }
+                }
+                Update::Question(prompt) => return self.flush(true, Some(&prompt)).await,
                 Update::Finish(notice) => {
                     if let Some(notice) = notice {
                         if !self.body.is_empty() {
@@ -345,7 +397,7 @@ impl Stream {
                     if self.address.route.is_none() {
                         self.body += "\n\n本条定时任务推送不支持直接续聊。请发送 `/sessions`，手动切换到对应的定时任务会话后再提问。";
                     }
-                    return self.flush(true).await;
+                    return self.flush(true, None).await;
                 }
             }
         }

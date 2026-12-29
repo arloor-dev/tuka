@@ -684,7 +684,11 @@ impl Host {
             return Err(Error::Conflict);
         }
         let cursor = p.cursor.clone();
+        let lane = self.queue.lane(&cursor.scope.session).ok();
         let entry = session.cancel_question(&cursor)?;
+        if let Some(route) = lane.as_ref().and_then(Lane::waiting_channel) {
+            self.finish_feishu_question(route, &cursor.run, target, "**已停止**");
+        }
         slot.tape.question_cancelled(entry);
         self.publish(
             "user_question_resolved",
@@ -743,7 +747,7 @@ impl Host {
         Ok(())
     }
 
-    fn resume_answer(
+    pub(super) fn resume_answer(
         self: &Arc<Self>,
         sid: &str,
         slot: Arc<Slot>,
@@ -850,29 +854,8 @@ impl Host {
         if route.is_none() && duplicate(&session)? {
             return Ok(());
         }
-        let Recovery::Waiting(p) = session.recovery()? else {
-            return Err(Error::Conflict);
-        };
-        if p.cursor.target.0 != target {
-            return Err(Error::Conflict);
-        }
-        let call = p.calls.first().ok_or(Error::Conflict)?;
-        let output = resolve(call, input)?;
-        if let Some((_, _, pending)) = self
-            .queue
-            .saved_answers()?
-            .into_iter()
-            .find(|(s, key, _)| s == sid && key == target)
-        {
-            let original = serde_json::from_value(pending.ok_or(Error::Conflict)?)
-                .map_err(|_| Error::Storage)?;
-            if resolve(call, original)? != output {
-                return Err(Error::Conflict);
-            }
-        }
         let mut updates = slot.tape.subscribe();
-        let mut flight = self.queue.claim_channel_answer(sid, target, route)?;
-        flight.restore_lease(&session);
+        let (flight, output) = self.claim_parked_answer(&session, target, input, route)?;
         self.resume_answer(sid, slot, guard, flight, output);
         // Acknowledge only the durable resolution, not acceptance in memory.
         // The worker continues independently of the HTTP request lifetime.
@@ -893,6 +876,40 @@ impl Host {
                 return Err(Error::Conflict);
             }
         }
+    }
+    /// The channel event and the parked question are claimed atomically.
+    /// A Feishu callback must ACK before any network I/O of the resumed turn.
+    pub(super) fn claim_parked_answer(
+        &self,
+        session: &Session,
+        target: &str,
+        input: Resolution,
+        route: Option<&tuka_store::queue::channels::Route>,
+    ) -> Result<(Flight, Output)> {
+        let sid = session.scope().session.as_str();
+        let Recovery::Waiting(p) = session.recovery()? else {
+            return Err(Error::Conflict);
+        };
+        if p.cursor.target.0 != target {
+            return Err(Error::Conflict);
+        }
+        let call = p.calls.first().ok_or(Error::Conflict)?;
+        let output = resolve(call, input)?;
+        if let Some((_, _, pending)) = self
+            .queue
+            .saved_answers()?
+            .into_iter()
+            .find(|(s, key, _)| s == sid && key == target)
+        {
+            let original = serde_json::from_value(pending.ok_or(Error::Conflict)?)
+                .map_err(|_| Error::Storage)?;
+            if resolve(call, original)? != output {
+                return Err(Error::Conflict);
+            }
+        }
+        let mut flight = self.queue.claim_channel_answer(sid, target, route)?;
+        flight.restore_lease(session);
+        Ok((flight, output))
     }
     pub(super) async fn resume_turn(
         self: &Arc<Self>,

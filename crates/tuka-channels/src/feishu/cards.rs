@@ -8,10 +8,17 @@ pub enum Target {
 }
 pub struct Card {
     client: Client,
-    path: String,
+    id: String,
     sequence: u32,
     pub message: String,
     sent: String,
+}
+/// Persist only identifiers and the last CardKit sequence, not callback tokens or form data.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct CardReceipt {
+    pub message: String,
+    id: String,
+    sequence: u32,
 }
 impl Client {
     pub async fn send(&self, target: &Target, kind: &str, body: Value) -> Result<String> {
@@ -78,7 +85,7 @@ impl Client {
             .await?;
         Ok(Card {
             client: self.clone(),
-            path: format!("cardkit/v1/cards/{id}"),
+            id: id.to_owned(),
             sequence: 0,
             message,
             sent: String::new(),
@@ -91,18 +98,18 @@ impl Card {
             return Ok(());
         }
         self.sequence += 1;
-        self.client.call(Method::PUT,&format!("{}/elements/stream_md/content",self.path),
+        self.client.call(Method::PUT,&format!("cardkit/v1/cards/{}/elements/stream_md/content",self.id),
             Some(json!({"uuid":Uuid::new_v4().to_string(),"content":full,"sequence":self.sequence}))).await?;
         self.sent = full.to_owned();
         Ok(())
     }
-    pub async fn close(mut self, full: &str) -> Result<()> {
+    pub async fn close(&mut self, full: &str) -> Result<()> {
         let final_flush = self.content(full).await;
         self.sequence += 1;
         self.client
             .call(
                 Method::PATCH,
-                &format!("{}/settings", self.path),
+                &format!("cardkit/v1/cards/{}/settings", self.id),
                 Some(
                     json!({"uuid":Uuid::new_v4().to_string(),"sequence":self.sequence,
                 "settings":json!({"config":{"streaming_mode":false}}).to_string()}),
@@ -111,8 +118,54 @@ impl Card {
             .await?;
         final_flush
     }
+    /// Replace the closed stream with a non-streaming interactive card.
+    pub async fn replace(self, card: Value) -> Result<CardReceipt> {
+        let sequence = self.sequence + 1;
+        self.client
+            .call(
+                Method::PUT,
+                &format!("cardkit/v1/cards/{}", self.id),
+                Some(
+                    json!({"uuid":Uuid::new_v4().to_string(),"sequence":sequence,
+                "card":{"type":"card_json","data":card.to_string()}}),
+                ),
+            )
+            .await?;
+        Ok(CardReceipt {
+            message: self.message,
+            id: self.id,
+            sequence,
+        })
+    }
 }
 impl Client {
+    /// Replace a single component without reconstructing the rendered prose
+    /// and uploaded image keys from a previous turn.
+    pub async fn replace_element(
+        &self,
+        card: &CardReceipt,
+        element_id: &str,
+        element: Value,
+    ) -> Result<()> {
+        let path = format!(
+            "cardkit/v1/cards/{}/elements/{}",
+            valid(&card.id)?,
+            valid(element_id)?
+        );
+        let payload = json!({"uuid":Uuid::new_v4().to_string(),"sequence":card.sequence + 1,
+            "element":element.to_string()});
+        // A click may still be awaiting its WebSocket ACK. Retry only a
+        // rejected edit, never an unknown outcome, with the original UUID.
+        for delay in [100, 400, 1000, 2000] {
+            match self.call(Method::PUT, &path, Some(payload.clone())).await {
+                Err(Error::Api(200810)) => tokio::time::sleep(Duration::from_millis(delay)).await,
+                r => return r.map(|_| ()),
+            }
+        }
+        self.call(Method::PUT, &path, Some(payload))
+            .await
+            .map(|_| ())
+    }
     pub async fn replace(&self, message: &str, token: &str, card: Value) -> Result<()> {
         if !token.is_empty()
             && self

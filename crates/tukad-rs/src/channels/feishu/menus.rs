@@ -2,13 +2,13 @@ use super::*;
 use tuka_agent::memory::Memory;
 use tuka_channels::feishu::Target;
 
-fn plain(s: &str) -> Value {
+pub(super) fn plain(s: &str) -> Value {
     json!({"tag":"plain_text","content":s})
 }
-fn md(s: &str) -> Value {
+pub(super) fn md(s: &str) -> Value {
     json!({"tag":"markdown","content":s})
 }
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('*', "\\*")
         .replace('_', "\\_")
@@ -21,7 +21,7 @@ fn header(title: &str, subtitle: &str, elements: Vec<Value>) -> Value {
         "header":{"title":plain(title),"subtitle":plain(subtitle),"template":"blue"},
         "body":{"elements":elements}})
 }
-fn button(route: &Route, title: &str, style: &str, mut action: Value) -> Value {
+pub(super) fn button(route: &Route, title: &str, style: &str, mut action: Value) -> Value {
     let mut b = json!({"tag":"button","text":plain(title),"type":style,"size":"medium"});
     if action.is_null() {
         b["disabled"] = json!(true)
@@ -45,7 +45,7 @@ fn row(content: Value, action: Value) -> Value {
         "columns":[{"tag":"column","width":"weighted","weight":4,"vertical_align":"center","elements":[content]},
         {"tag":"column","width":"auto","vertical_align":"center","elements":[action]}]})
 }
-fn buttons(a: Value, b: Value) -> Value {
+pub(super) fn buttons(a: Value, b: Value) -> Value {
     json!({"tag":"column_set","flex_mode":"none","horizontal_spacing":"small",
         "columns":[{"tag":"column","width":"weighted","weight":1,"elements":[a]},
                    {"tag":"column","width":"weighted","weight":1,"elements":[b]}]})
@@ -474,6 +474,11 @@ impl Host {
         } else {
             format!("card:{event}")
         };
+        if field(action, "action") == "ask_user" {
+            // claim_channel_answer reserves the event itself. Do not consume
+            // it here or redirect an old card to the current /use selection.
+            return h.question_action(&route, &id, &v["action"]).await.map(Some);
+        }
         if !h.queue.take_channel_command(&route)? {
             return Ok(None);
         }
