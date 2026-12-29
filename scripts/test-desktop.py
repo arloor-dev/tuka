@@ -1,6 +1,5 @@
 """Run isolated desktop tests over SSH, or explicitly on the Mac mini itself."""
 import argparse
-import contextlib
 from desktop_tests.session_runs import tunnel
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -25,7 +24,7 @@ from desktop_tests.suites import plan, SUITES, SCENES
 ROOT = Path(__file__).resolve().parents[1]
 MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
-          'desktop/src', 'desktop/assets', 'desktop/terminal_libs.py', *MAC_CLIENT, 'testdata/session-runs/v1')
+          'desktop/src', 'desktop/assets', 'crates/tuka-pty/Cargo.toml', 'crates/tuka-pty/src', 'desktop/terminal_libs.py', *MAC_CLIENT, 'testdata/session-runs/v1')
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}
 # Keep macmini awake for the entire worker, including builds and gaps between replays.
 # Tie assertions to the command, not a fixed timer or a detached background process.
@@ -42,7 +41,8 @@ def git(*args):
 
 def source(path):
     return (path.startswith('testdata/session-runs/v1/') and path.endswith('.json') or path in INPUTS[:4] or path in ('desktop/src/terminal/ghostty/bridge.c', 'desktop/terminal_libs.py') or path in MAC_CLIENT or path == 'desktop/src/terminal/LICENSES.txt'
-            or path.startswith('desktop/src/') and path.endswith('.rs')
+            or path == 'crates/tuka-pty/Cargo.toml'
+            or path.startswith(('desktop/src/', 'crates/tuka-pty/src/')) and path.endswith('.rs')
             or path.startswith('desktop/assets/') and Path(path).suffix in
             {'.svg', '.icns', '.ico', '.rgba', '.png'})
 
@@ -107,7 +107,8 @@ def local_mac(platform, archive, out, run_id, cancel):
     with (dest / 'transport.log').open('wb') as log:
         subprocess.run(['tar', '-xzf', archive], cwd=folder, check=True, env=env)
         shutil.copyfile(out / 'config.json', folder / 'config.json')
-        with subprocess.Popen(shlex.split(WORKERS[platform]), cwd=folder, env=env,
+        cases = json.loads((out / 'config.json').read_text())['matrix'][platform]
+        with tunnel(None, folder, SSH, cases), subprocess.Popen(shlex.split(WORKERS[platform]), cwd=folder, env=env,
                               start_new_session=True, stdin=subprocess.DEVNULL,
                               stdout=log, stderr=subprocess.STDOUT) as proc:
             while proc.poll() is None:
@@ -148,7 +149,7 @@ def remote(platform, archive, out, run_id, cancel):
             # Keep the control channel alive on Ctrl-C until the remote task's finally
             # has unregistered it. Do not send an interrupt to unrelated desktop apps.
             cases = json.loads((out / 'config.json').read_text())['matrix'][platform]
-            with (tunnel(host, folder, SSH) if 'session-runs' in cases else contextlib.nullcontext([])) as forwarding:
+            with tunnel(host, folder, SSH, cases) as forwarding:
                 cmd = ['ssh', *SSH, *forwarding, host, f'cd {folder} && tar -xzf input.tgz && {launch}']
                 with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as result:
                     deadline = time.monotonic() + 6*3600

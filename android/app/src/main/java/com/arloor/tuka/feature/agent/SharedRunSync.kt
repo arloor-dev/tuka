@@ -24,6 +24,13 @@ private const val RETRY_HANDSHAKE_MS = 5_000L
 
 internal data class RunSyncExit(val reset: Boolean = false, val failureCode: String = "")
 
+// After eviction the session-only endpoint returns the retained suffix.
+// Older daemons omit its identity, so keep history polling in that case.
+internal fun RunEventsResponse.canResume(bound: RunSnapshot): Boolean =
+    running && !resetRequired && !hasMore && nextCursor > 0 && nextCursor >= events.size &&
+        runId.isNotBlank() && runId == bound.active?.runId && bootId == bound.bootId &&
+        historyEpoch == bound.historyEpoch
+
 // Neither response bodies nor exception messages are safe to include in logcat.
 private fun Throwable.syncReason(): String =
     (this as? ApiException)?.statusCode?.let { "http_$it" } ?: (cause ?: this).javaClass.simpleName
@@ -39,9 +46,10 @@ internal suspend fun followSharedRun(
     onInput: (String) -> Unit,
     onPage: (RunEventsResponse) -> Unit,
     log: (String) -> Unit,
+    initialCursor: Long = 0,
 ): RunSyncExit = coroutineScope {
-    val runId = requireNotNull(bound.active).runId
-    var cursor = 0L
+    val expectedRun = requireNotNull(bound.active).runId
+    var cursor = initialCursor
     var committed: String? = null
     var failures = if (startPolling) retryDelaysMs.size + 1 else 0
     val coalescer = StreamEventCoalescer(this) { if (isCurrent()) onEvents(it) }
@@ -49,6 +57,19 @@ internal suspend fun followSharedRun(
     fun reset(reason: String): RunSyncExit {
         log("history reason=$reason cursor=$cursor")
         return RunSyncExit(reset = true)
+    }
+
+    fun RunEventsResponse.stale() = resetRequired ||
+        (runId.isNotEmpty() && runId != expectedRun) ||
+        (bootId.isNotEmpty() && bootId != bound.bootId) ||
+        (historyEpoch != null && historyEpoch != bound.historyEpoch)
+
+    fun confirm(eventId: String?) {
+        if (!eventId.isNullOrBlank() && eventId != committed) {
+            coalescer.flush()
+            onInput(eventId)
+            committed = eventId
+        }
     }
 
     while (isCurrent()) {
@@ -74,12 +95,13 @@ internal suspend fun followSharedRun(
                 ensureActive()
                 if (!isCurrent()) return@coroutineScope RunSyncExit()
                 if (page != null) {
-                    if (page.resetRequired || (page.historyEpoch != null && page.historyEpoch != bound.historyEpoch)) {
+                    if (page.stale()) {
                         return@coroutineScope reset("poll_reset")
                     }
                     if (page.nextCursor != cursor + page.events.size || page.hasMore && page.events.isEmpty()) {
                         return@coroutineScope reset("poll_cursor")
                     }
+                    confirm(page.eventId)
                     onEvents(page.events)
                     onPage(page)
                     cursor = page.nextCursor
@@ -120,12 +142,8 @@ internal suspend fun followSharedRun(
                         log("sse_connected cursor=$cursor probe=$probing")
                     }
                     is RunStreamEvent.InputCommitted -> {
-                        if (!announced || frame.runId != runId) return@coroutineScope reset("input_mismatch")
-                        if (committed != frame.eventId) {
-                            coalescer.flush()
-                            onInput(frame.eventId)
-                            committed = frame.eventId
-                        }
+                        if (!announced || frame.runId != expectedRun) return@coroutineScope reset("input_mismatch")
+                        confirm(frame.eventId)
                     }
                     is RunStreamEvent.Event -> {
                         if (!announced) return@coroutineScope reset("missing_session")
@@ -137,9 +155,24 @@ internal suspend fun followSharedRun(
                     is RunStreamEvent.Cursor -> {
                         // The Go daemon can repeat the current cursor before session while admitting a run.
                         if (frame.nextCursor != cursor) return@coroutineScope reset("sse_cursor")
+                        if (announced && frame.continuation != null) {
+                            if (frame.continuation.stale()) return@coroutineScope reset("sse_continuation")
+                            coalescer.flush()
+                            onPage(frame.continuation)
+                        }
                     }
-                    is RunStreamEvent.Done -> return@coroutineScope RunSyncExit()
-                    is RunStreamEvent.Error -> return@coroutineScope RunSyncExit(failureCode = frame.page.code)
+                    is RunStreamEvent.Terminal -> {
+                        val page = frame.page
+                        if (page.stale()) return@coroutineScope reset("sse_terminal")
+                        // A very fast run can park without any cursor frame. Apply
+                        // its final state before the history fetch, which may fail.
+                        if (announced && page.runId == expectedRun && page.bootId == bound.bootId) {
+                            confirm(page.eventId)
+                            coalescer.flush()
+                            onPage(page)
+                        }
+                        return@coroutineScope RunSyncExit(failureCode = page.code)
+                    }
                     is RunStreamEvent.Reset -> return@coroutineScope reset("sse_reset")
                 }
                 hasFrame = iterator.hasNext()

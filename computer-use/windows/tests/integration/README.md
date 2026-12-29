@@ -3,14 +3,14 @@
 Run from a PowerShell terminal on an unlocked Windows desktop:
 
 ~~~powershell
-.\computer-use\windows\tests\integration\run_all.ps1 -SkipGo
-.\computer-use\windows\tests\integration\run_all.ps1 -Demo -SkipGo
+.\computer-use\windows\tests\integration\run_all.ps1
+.\computer-use\windows\tests\integration\run_all.ps1 -Demo
 .\computer-use\windows\tests\integration\run_all.ps1 -Release -OutputDir .\windows-integration-report
 ~~~
 
 The script rebuilds the CLI and the two examples, runs the Windows crate's
-regular Cargo tests, runs the desktop matrix, and runs the Go computer-agent
-and computer-client tests unless you pass `-SkipGo`. It runs the remaining
+regular Cargo tests and the desktop matrix, then builds the Rust daemon and
+checks its `computer-use status` client against a disposable profile. It runs the remaining
 suites after a failure and exits with code 1 if any suite fails. The two older
 desktop test binaries keep their existing Cargo `#[ignore]` settings.
 

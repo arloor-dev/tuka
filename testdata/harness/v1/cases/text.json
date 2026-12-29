@@ -1,0 +1,18 @@
+{
+  "case_id": "text",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "done",
+    "queue A",
+    "queue B"
+  ],
+  "fault_points": [],
+  "observations": [
+    "answer",
+    "completed"
+  ],
+  "expected": "expected/text.json",
+  "invariants": [
+    "single terminal, no tool, FIFO"
+  ]
+}

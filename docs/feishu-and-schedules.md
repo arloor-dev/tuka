@@ -44,6 +44,14 @@ Tuka 内置**飞书 WebSocket 长连接机器人**、**本地定时任务调度�
 
 这些会话在桌面端或 Android 续聊时仍保留精简工具集，支持 `ask_user`，不提供 Plan、方案卡片或 Todo 工具。需要完整工具集时，请在客户端新建普通会话。
 
+### 飞书问答卡片（`ask_user`）
+
+当助手需要你做选择或补充信息时，当前回复会变成一张问答卡片。请确保应用已订阅 `card.action.trigger`（卡片回传交互）。
+
+- 在下拉框单选或多选，也可以填写自定义回答或补充说明。多道题可以一起提交，至少回答一题。点击 **提交回答** 后继续原任务；**跳过** 由助手自行决定，不等于停止任务。
+- 卡片始终对应原会话和原问题，切换会话后点击旧卡片不会改变当前会话选择。群聊或话题中只有发起这次请求的成员可答。已处理的卡片不能再次提交。
+- 表单加载失败时，仍可在原会话中用文字回答。单题回复选项编号或自定义内容，多选用逗号分隔；多题每行写一个 `题号: 答案`，如第一行 `1: 2`，第二行 `2: 1,3`。群聊需要 @ 机器人。回复 `跳过` 或发送 `/stop` 可分别跳过提问或中止任务。
+
 飞书和微信发起的 `ask_user` 支持跨 daemon 重启：可以在原聊天答题，也可从有权访问同一会话的桌面或 Android 答题。续跑结果属于原会话和原聊天，不会改发给最后打开的窗口或另一个群。绑定或发送权限变化时不会换目标投递。无人值守定时运行不会挂起等人。
 
 ---
@@ -68,7 +76,7 @@ Tuka 内置轻量本地调度器，按设定时间自动触发 Agent 任务（�
 
 ### 存储结构与格式
 
-[默认记忆根目录](../daemon/cmd/tukad/config.go)为 `<data_dir>/sessions/memory/`，再[按应用和用户隔离](../daemon/internal/usermemory/service.go)。每个 `<app-hash>/<user-hash>/` 下有 `MEMORY.md`、`notes/` 和 `.state/`。记忆工具使用相对于该用户目录的路径，例如 `notes/<slug>.md`。笔记由 YAML Frontmatter 与 Markdown 正文组成：
+[默认记忆根目录](../crates/tukad-rs/src/settings.rs)为 `<data_dir>/sessions/memory/`，再[按应用和用户隔离](../crates/tuka-agent/src/memory.rs)。每个 `<app-hash>/<user-hash>/` 下有 `MEMORY.md`、`notes/` 和 `.state/`。记忆工具使用相对于该用户目录的路径，例如 `notes/<slug>.md`。笔记由 YAML Frontmatter 与 Markdown 正文组成：
 
 ```markdown
 ---
@@ -78,7 +86,7 @@ category: preference
 scope: global
 ---
 
-- Go 守护进程改动后优先运行 `go test -race -gcflags="all=-N -l" ./...`。
+- 渠道改动后从仓库根运行 `python3 scripts/build-tukad.py test -- -p tuka-channels`。
 - Rust 桌面端修改 UI 后确认 `cargo test --offline` 通过。
 ```
 
@@ -87,7 +95,7 @@ scope: global
   - `scope` 支持 `global` 或具体项目名称（`category: project` 必须指定具体项目作用域）。
 - **容量与索引**：单用户上限 **200 个**记忆文件、单文件上限 **32 KiB**；系统维护核心偏好预览与最近更新主题目录（`MEMORY.md` 索引自动派生，无需手动编辑）。
 
-启用长期记忆后，[记忆插件](../daemon/internal/usermemory/plugin.go)在符合条件的会话首次运行时追加快照事件；若上次快照之后发生过压缩，下一次运行会追加新快照。平时编辑笔记不会改写已有事件，需要最新正文和版本号时使用 `memory_read`。
+启用长期记忆后，[记忆插件](../crates/tuka-agent/src/memory.rs)在符合条件的会话首次运行时追加快照事件；若上次快照之后发生过压缩，下一次运行会追加新快照。平时编辑笔记不会改写已有事件，需要最新正文和版本号时使用 `memory_read`。
 
 ### 可靠性与管理方式
 

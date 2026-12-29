@@ -1,0 +1,17 @@
+[
+  {
+    "case_id": "post_write",
+    "step": 0,
+    "layer": "L1",
+    "kind": "reload",
+    "logical_id": "TestF7PostWriteCallbackFailureDoesNotDuplicateCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "callback": 1,
+      "calls": 1,
+      "checkpoints": 1,
+      "error": true
+    },
+    "causes": []
+  }
+]

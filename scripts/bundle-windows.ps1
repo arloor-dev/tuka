@@ -8,7 +8,6 @@
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
-$DaemonDir = Join-Path $RootDir "daemon"
 $DesktopDir = Join-Path $RootDir "desktop"
 $ComputerWinDir = Join-Path $RootDir "computer-use\windows"
 $DistDir = Join-Path $RootDir "dist\Tuka"
@@ -185,14 +184,9 @@ Ensure-FontPack -PackName "JetBrainsMono" -ZipUrl "https://github.com/JetBrains/
     "JetBrainsMono-Bold.ttf"    = @("JetBrainsMono-Bold.ttf")
 }
 
-Write-Host "[bundle] Building Go daemon (tukad.exe)..." -ForegroundColor Cyan
-Push-Location $DaemonDir
-try {
-    python (Join-Path $RootDir "scripts/build-tukad.py") build --target windows-amd64 --output (Join-Path $DaemonDir "tukad.exe")
-    if ($LASTEXITCODE -ne 0) { throw "Building tukad.exe failed (exit $LASTEXITCODE)" }
-} finally {
-    Pop-Location
-}
+Write-Host "[bundle] Building Rust daemon (tukad.exe)..." -ForegroundColor Cyan
+python (Join-Path $RootDir "scripts/build-tukad.py") build --target windows-amd64 --output (Join-Path $ToolsDir "bin\tukad.exe") --licenses (Join-Path $ToolsDir "database-licenses.txt")
+if ($LASTEXITCODE -ne 0) { throw "Building tukad.exe failed (exit $LASTEXITCODE)" }
 
 Write-Host "[bundle] Building native computer-use controller (win-ctl.exe)..." -ForegroundColor Cyan
 Push-Location $ComputerWinDir
@@ -206,7 +200,7 @@ try {
 Write-Host "[bundle] Building Rust GPUI desktop app (release)..." -ForegroundColor Cyan
 Push-Location $DesktopDir
 try {
-    cargo build --release --bin tuka
+    cargo build --locked --release --bin tuka
     if ($LASTEXITCODE -ne 0) { throw "Building tuka.exe failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
@@ -225,8 +219,8 @@ foreach ($file in @("ghostty-vt.dll", "conpty.dll", "OpenConsole.exe")) {
 Copy-Item (Join-Path $DesktopDir "src\terminal\LICENSES.txt") (Join-Path $DistDir "terminal-licenses.txt")
 # 192px rendition of desktop/assets/tuka.svg from scripts/generate-icons.py.
 Copy-Item (Join-Path $RootDir "desktop\assets\notification.png") (Join-Path $DistDir "notification.png")
-Copy-Item (Join-Path $DaemonDir "third_party/go-sqlite3/native/windows-amd64/database-licenses.txt") $DistDir
-Copy-Item (Join-Path $DaemonDir "tukad.exe") (Join-Path $DistDir "tukad.exe")
+Copy-Item (Join-Path $ToolsDir "database-licenses.txt") $DistDir
+Copy-Item (Join-Path $ToolsDir "bin\tukad.exe") (Join-Path $DistDir "tukad.exe")
 Copy-Item (Join-Path $ToolsDir "bin\rg.exe") (Join-Path $DistDir "rg.exe")
 Copy-Item $BundledAgentBrowser (Join-Path $DistDir "agent-browser.exe")
 Copy-Item (Join-Path $ComputerWinDir "target\release\win-ctl.exe") (Join-Path $DistDir "win-ctl.exe")
@@ -261,19 +255,9 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
 
 Write-Host "[bundle] Verifying bundled ripgrep and agent-browser without developer PATH..." -ForegroundColor Cyan
 $OriginalPath = $env:PATH
-$OriginalRequireAB = $env:TUKA_REQUIRE_BUNDLED_AGENT_BROWSER
-Push-Location $DaemonDir
+python (Join-Path $RootDir "scripts/build-tukad.py") verify --output (Join-Path $DistDir "tukad.exe")
+if ($LASTEXITCODE -ne 0) { throw "Bundled tukad.exe could not serve a local client (exit $LASTEXITCODE)" }
 try {
-    # Exercise file-tool and browser-agent discovery with the packaged binaries.
-    # Each regression test launches a separate process whose PATH has no external installation.
-    $env:PATH = "$DistDir;$OriginalPath"
-    $env:TUKA_REQUIRE_BUNDLED_AGENT_BROWSER = "1"
-    python (Join-Path $RootDir "scripts/build-tukad.py") test --target windows-amd64 '--' ./internal/tools -run '^TestFileServiceUsesBundledRipgrepWithoutPATH$' -count=1
-    if ($LASTEXITCODE -ne 0) { throw "Bundled ripgrep regression test failed (exit $LASTEXITCODE)" }
-
-    python (Join-Path $RootDir "scripts/build-tukad.py") test --target windows-amd64 '--' ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1
-    if ($LASTEXITCODE -ne 0) { throw "Bundled agent-browser regression test failed (exit $LASTEXITCODE)" }
-
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     & (Join-Path $DistDir "rg.exe") --version
     if ($LASTEXITCODE -ne 0) { throw "Bundled rg.exe cannot run with minimal PATH (exit $LASTEXITCODE)" }
@@ -282,12 +266,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Bundled agent-browser.exe cannot run with minimal PATH (exit $LASTEXITCODE)" }
 } finally {
     $env:PATH = $OriginalPath
-    if ($null -eq $OriginalRequireAB) {
-        Remove-Item Env:TUKA_REQUIRE_BUNDLED_AGENT_BROWSER -ErrorAction SilentlyContinue
-    } else {
-        $env:TUKA_REQUIRE_BUNDLED_AGENT_BROWSER = $OriginalRequireAB
-    }
-    Pop-Location
 }
 
 Write-Host "[bundle] Bundle verified: $DistDir" -ForegroundColor Green

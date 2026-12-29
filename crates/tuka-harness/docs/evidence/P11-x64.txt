@@ -1,0 +1,135 @@
+P11 / x86-64 native drills / 2026-12-28
+source 020abce059d9bf65142d03387f67743c0a02a86d01ffcb595d8c527b58ce2cd6
+reference e2927508c5783653533458277fad8f294fad014e
+
+Windows 11 AMD64 10.0.26300
+ripgrep 15.1.0
+probe a992bc91506d03cadd655882f29b455b1a365ef1defe418fbde4b07c006e2aeb
+reference 9d8b5e5b920205c07bf001e21b45c6e781739dc7ab68c4ca6e4e1b41c310f375
+PASS headless=true cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=true cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+candidate 7f8fec62becbcb08c033572381b2cfc9576354cbd036e6cf142b4be27f338515
+PASS headless=true cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=true cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+
+main suite (host test inputs unchanged after Android fix)
+role package sha256 pass skip
+reference tools d333db577ca1f072c082510321638903f7ad768d407f5eb589cd4174ae28e20a 21 0
+reference hitl 3311cbe64017d8d12ca1a0e638feef736598e4831201462b153901bfe88907b1 6 0
+reference sessionrun 49c8c61b6bb50486ce471011039f75731394eee09318d40fee1bdedf8ecec79a 14 0
+reference runtime 996d28d44fbb47eabd950ea64d40d335556028380c11986580a020f1213acd4b 30 0
+reference agentapp 42a6d7736276d3db9350d585d07064d16637734e0a289482fe01d75d238c5027 12 1
+reference asynctask 777fd22e685675e2a5c5f6718c096e69238cf88a30c8e08959d5d25679751b60 30 0
+reference adkbridge d7dd842c735d4d9e79fac13b6d93af6100cfe8ae50f52bd4b80f8b378d09eb54 33 0
+reference api 757dc9cfbcf3d85740dc950bedf6c3ed5abd3de9cf75b5cf3ca44172372c12b2 20 1
+reference harness b8a4ce42784d3a3746cb7198815ae7232c9ed94d39ef039365c42f639bda3005 4 1
+candidate tools 96b9acc4db612662d46761f2c9c320c0f769b1319e247cd672ddac40c5438d3a 21 0
+candidate hitl 81154d8f2ac468089b556c671790a1a777ecac6c0753735dd37b78e1542c8e58 6 0
+candidate sessionrun 15a2ad2129cfb9946d5e57c0c3817a64a7190fd9b85428b5bf9843efd1354940 14 0
+candidate runtime a8be323c8e59bdad1fcc805f00bbe558be7654cc7601e95a3ee6193d264f690d 32 0
+candidate agentapp 8341d372f0f4fcac1ad023d6c59aeb1c0785ea39fa6988f808ef6755e3957f8e 12 1
+candidate asynctask 28f7cf650dd194bc6363399c0c11cacd9208a507b2b680cd174c9213370ce01a 30 0
+candidate adkbridge 8277ebd59ab4a4d9ecd43b392989edf028c61b0d88daa582dcb7971b24b8842f 33 0
+candidate api faea78ed867dfc09bc5b032f34de3e57b2050504d51a7bc04976df59defe7572 21 1
+candidate harness 6de2b56fb4624426017f37d21a1a4e5f25e7d01b7e7a20b5bc0e049b894798b4 4 1
+candidate runner fb3d8a31daa9a8f8b67c9b9cef4d24868ef097bdb4f06b57e50bb8a2bdcc641f 8 0
+candidate continuation 4f063b4f0ee09ee146af3f65df94e808c420e5ad5e6d9606a7e23c78804353b6 2 0
+candidate native 00c7cecdc8cf707e46dabdaa7b92d846b75b369957e18240c735a8f30d1f3b58 9 0
+rust context 3b62b926600331deed44ac6a73e1146c6bc1034b44a3e188ba812fd959666713 1 0
+rust tools c13371b8683c90bd10db4fb1fe8f38e898076a09adca06811496124b971dafc3 3 0
+rust protocol e9797cc18f71190642295e9f8d09c6990a7fde22f010b901eb8fe11d3c6e3eb9 2 0
+rust prompt_cache ea1958254c2bd6f6658851ef2038eb5eeb043b1601d62f26b27e87d4db9c192d 1 0
+rust control 7c9ed098143852866dde7d7c00ca5bb0f20fd4d7495b16f7735e87202227b396 3 0
+rust engine 8b6e3b6cf2463341e54201d2ab2ad20aebb5ed9005bc99c8e9fc0e0963ec169e 4 0
+rust compaction c04911bbc4717e0921791ef5b5b4ea5f838ec14b81f36c2d3091eb6c5f696ec1 4 0
+rust stream cd8192ea91d52a38ac0b4bbd9930004244058fc3f252f62696d6713f7ef25313 2 0
+rust replay 294b9ff42891dc42b85c1a9c8565ae5d1e4eeea6f7e8c1ef33815388332b3850 3 0
+rust recovery ba46e3c2c3e89aaca699b827c2a215c39444ef25cef4bcfa72c4a68db767a8d1 3 0
+rust orchestration 19d4aeeea171070b9317904d0106d11d182183bae1652abbb3084df984acb925 18 0
+reference pass=170 skip=3 failure=0
+  skipped TestLiveGrokAgentLoopKeepsResponseBodiesIndependent TestSessionRunNativeFixture TestTerminalShutdownDrainsHTTPBeforeCancel
+  verified TestApplyPatchSafeSymlink TestApplyPatchPreflightRejectsUnsafeOrInvalidChanges/symlink_parent TestReadPoolReopen
+candidate pass=192 skip=3 failure=0
+  skipped TestLiveGrokAgentLoopKeepsResponseBodiesIndependent TestSessionRunNativeFixture TestTerminalShutdownDrainsHTTPBeforeCancel
+  verified TestApplyPatchSafeSymlink TestApplyPatchPreflightRejectsUnsafeOrInvalidChanges/symlink_parent TestReadPoolReopen
+
+additional Windows terminal and shell checks
+role package sha256 pass skip
+reference terminal 83381b1977956eddef6d366ab887792d5f22fa046323eab7a4e0c640585a32a0 4 0
+reference tools d333db577ca1f072c082510321638903f7ad768d407f5eb589cd4174ae28e20a 10 0
+candidate terminal 83381b1977956eddef6d366ab887792d5f22fa046323eab7a4e0c640585a32a0 4 0
+candidate tools 96b9acc4db612662d46761f2c9c320c0f769b1319e247cd672ddac40c5438d3a 10 0
+reference pass=14 skip=0 failure=0
+  verified TestWindowsConPTYGraphics TestShellRunCapturesOutputAndExitCode
+candidate pass=14 skip=0 failure=0
+  verified TestWindowsConPTYGraphics TestShellRunCapturesOutputAndExitCode
+Rust 44/44 names match macOS
+reference wire 8 da4fd1721d3e162b84a09f38f075178cf2f369dcb5e8339df8f28ebe5394f114
+candidate wire 8 da4fd1721d3e162b84a09f38f075178cf2f369dcb5e8339df8f28ebe5394f114
+reference history 2 19e1cb6ed30b0954c1d1b0e5338e8fe0bb0a4a99e7bd01c5b8483873bbd5b4d6
+candidate history 2 19e1cb6ed30b0954c1d1b0e5338e8fe0bb0a4a99e7bd01c5b8483873bbd5b4d6
+
+Linux 6.18.58.1-microsoft-standard-WSL2 x86_64
+ripgrep 14.1.1
+probe 3ecfd73b34b409819ea511b49eab207cd7986bf7eb2d80dc4033d8f5b4c01384
+reference a4960489bcc0c5d4d88eabe9651fec0d1a9a37b8eac0a6c841aa1c1dd9de9e03
+PASS headless=true cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=true cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+candidate bcd39ad893e36d756aceab40c7dd1dd2e5d043abe3253a27fde9f5c82063da02
+PASS headless=true cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=true cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=false auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+PASS headless=false cipher=true auth, capabilities, 2 model calls, tool, SSE, lock, restart, isolation, shutdown
+
+main suite (host test inputs unchanged after Android fix)
+role package sha256 pass skip
+reference tools 692c4977386aab88b84c0bc0bcaecde6380f488fc85fd560985199f8759d50e3 4 0
+reference terminal fb4e04af83ed38c5ed148341f5c01e9e3df58a293aee7fee294fc46ac746e34f 11 0
+reference hitl a7818774389d27673494271d4f2ed9275d4b1d1cad9d1a6548d7063e318d94d8 6 0
+reference sessionrun e1fca93f2eeb0230cdc9b367c6df9a1bdeebb29768acb44d261c188f8c0b095e 14 0
+reference runtime 791395ab247a2b424eedc98c556e8e3f46376dc8651a28c90ecda176a50101d5 30 0
+reference agentapp 77fb735e830f20fd0f873f9b89c72846369550d857ddb021df4596348743cf34 12 1
+reference asynctask 43e2eba518dc466d9a9c804808049b5e5b9531bc6ebf5578f8f9e4405198e003 30 0
+reference adkbridge f931651b8eaeb6f1a54a9820a583db49f2a2c453cf2c5381b71f57087f3748fc 33 0
+reference api 2c205be8479a7f379fe16ea4a8da365fec157dfc100bda1179d3b5c00ac65c8a 20 2
+reference harness 01a9925958871a1057c335e3496f3ba3d5627bfdae5ac4c78598cb33dba22941 5 0
+candidate tools c47cc92f4a6557401d3b90ea2b6fceeff3cfe87ddbf9774335ce00491bb35daa 4 0
+candidate terminal 82a90c1077a2faf493dd4bd3b47de4ed58b74c903b183db19c9281bffb0decce 11 0
+candidate hitl e04a8d4d69d57b4cdfbdd8cfbe56f78c08e2ce6884962ad54cdcd897fffdc17a 6 0
+candidate sessionrun cbb7ae221ed28412fff93dfe05effda35489e5662ed133154d7d94e2f6621c04 14 0
+candidate runtime cd3648925b2951c08027960a7b6195addf57427e8bafaf511223b3038f100c93 32 0
+candidate agentapp 84aeec05c195d79c83d9c0a807a00624098dab00a292ac5f508deccead403aff 12 1
+candidate asynctask b1c71959b0a471d9c0aab669ce626b603cbd26231c8a587ef71a0f39b79e0952 30 0
+candidate adkbridge 476a8c94e9c76c5ee45a1cd69c6bc16248d23e91271230b84a3fe9ea803079f4 33 0
+candidate api 3c9af5025dc51d26757dffcb1b25bbff5a43ae9c568daa020990d80c1436bf27 21 2
+candidate harness b2cbfc1fb5fbf643e8ca4f78ee5eecd99666dae47ace80766083401232bb6811 5 0
+rust context 09fbc1adc1465bc3ed9ff645759dec255ac9ed60d711a09972167d21802196fa 1 0
+rust tools d00c2a253daa30eb5738fc903752c2fb2e79b7e63dca150bf55a1d306f665c5e 3 0
+rust protocol 49125615d49ca7004499bb2c98b6545fa1ee53bb069025e0c3f675cf68634398 2 0
+rust prompt_cache 4d7f3b743eb913d466e6ae289933a430f660f9ba6cc5919ff180c3e5f715f7c5 1 0
+rust engine 81f75b7fb3784f7044dfdc4bcf14df4604bed55b26d2dec0f3e05aa55d51d17e 4 0
+rust control b7a1103d6e04027f5567312c2fdf96b5694d48cc0ed2054937b02baf9be2838f 3 0
+rust compaction 599306d9bd1331460c06b71cd1e75d9f2c896e625b221e56b87ab865358154ce 4 0
+rust replay 6a3332cc8de25b0b1630297cdba054fb71538902523c4a6d0fa74f92061e8522 3 0
+rust stream 3111274e72fa02551c266eca5597fdfdd52ef26faced19f9145e2bd9961e3d21 2 0
+rust recovery e3bb92de448175d360f5f227bd658c093ac7c518d23bbf6af21d403c5f56e93f 3 0
+rust orchestration ee8cd2454a3dc28c0b9a939f8cc46168975436f1f2750ed2ae0b82a877ba1954 18 0
+reference pass=165 skip=3 failure=0
+  skipped TestLiveGrokAgentLoopKeepsResponseBodiesIndependent TestSessionRunNativeFixture TestSessionRunProfile
+  TestShellRunReleasesSlotWhenDetachedChildKeepsOutputOpen 20/20 range=0.10..0.11 s
+  TestGlobalQuotaAndShutdown 20/20 range=0.01..0.01 s
+candidate pass=168 skip=3 failure=0
+  skipped TestLiveGrokAgentLoopKeepsResponseBodiesIndependent TestSessionRunNativeFixture TestSessionRunProfile
+  TestShellRunReleasesSlotWhenDetachedChildKeepsOutputOpen 20/20 range=0.10..0.10 s
+  TestGlobalQuotaAndShutdown 20/20 range=0.00..0.01 s
+Rust 44/44 names match macOS
+reference wire 8 da4fd1721d3e162b84a09f38f075178cf2f369dcb5e8339df8f28ebe5394f114
+candidate wire 8 da4fd1721d3e162b84a09f38f075178cf2f369dcb5e8339df8f28ebe5394f114
+reference history 2 19e1cb6ed30b0954c1d1b0e5338e8fe0bb0a4a99e7bd01c5b8483873bbd5b4d6
+candidate history 2 19e1cb6ed30b0954c1d1b0e5338e8fe0bb0a4a99e7bd01c5b8483873bbd5b4d6

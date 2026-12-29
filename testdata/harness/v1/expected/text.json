@@ -1,0 +1,30 @@
+[
+  {
+    "case_id": "text",
+    "step": 0,
+    "layer": "L1",
+    "kind": "answer",
+    "logical_id": "TestHarnessText",
+    "attempt": 1,
+    "payload": {
+      "bytes": 4,
+      "calls": 1,
+      "finals": 1,
+      "tool_calls": 0
+    },
+    "causes": []
+  },
+  {
+    "case_id": "text",
+    "step": 1,
+    "layer": "L1",
+    "kind": "completed",
+    "logical_id": "TestSessionRunQueueClients",
+    "attempt": 1,
+    "payload": {
+      "extra": 0,
+      "turns": 2
+    },
+    "causes": []
+  }
+]

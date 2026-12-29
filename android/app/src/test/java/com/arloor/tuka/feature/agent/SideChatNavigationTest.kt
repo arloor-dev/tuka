@@ -56,7 +56,9 @@ class SideChatNavigationTest {
         assertNull(ui.withRunSnapshot(snapshot.copy(queue = emptyList())).editingQueuedItemId)
         assertNull(ui.withRunSnapshot(snapshot).editingQueuedItemId)
         for (reason in listOf("mutation_failed", "edit_expired", "needs_review", "media_missing",
-            "forbidden", "origin_unavailable", "reply_unavailable", "channel_failed")) {
+            "forbidden", "origin_unavailable", "reply_unavailable", "channel_failed",
+            "conflict", "auth_required", "permission_denied", "budget_exceeded", "context_exceeded",
+            "output_limit", "provider_protocol_error", "internal")) {
             assertNotEquals(reason, formatPauseReason(reason))
             assertNotEquals(reason, formatQueueErrorCode(reason))
         }

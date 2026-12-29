@@ -73,6 +73,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.arloor.tuka.core.agent.AsyncTaskTail
 import com.arloor.tuka.core.agent.AsyncTaskView
 import com.arloor.tuka.core.agent.TukaTarget
+import com.arloor.tuka.core.network.ApiException
 import com.arloor.tuka.ui.Border
 import com.arloor.tuka.ui.Card
 import com.arloor.tuka.ui.CardVariant
@@ -100,6 +101,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -155,13 +157,28 @@ internal fun Flow<AsyncTaskView?>.tailSignals(sid: String, id: String, stderr: B
     }
 }.conflate()
 
+internal enum class ShellStreamState(val label: String, val hint: String) {
+    Loading("连接中", "正在读取终端状态…"),
+    Waiting("等待结果", "等待命令启动或结果同步"),
+    Live("前台运行", "已连接到实时输出"),
+    Retry("重试中", "暂时无法读取实时输出，正在重试"),
+}
+
+internal fun shellStreamState(error: Throwable?): ShellStreamState = when {
+    error == null -> ShellStreamState.Live
+    // The live buffer is missing both before startup and after exit.
+    error is ApiException && error.statusCode == 404 -> ShellStreamState.Waiting
+    else -> ShellStreamState.Retry
+}
+
 internal fun Flow<AgentViewModel.InlineShellSignal?>.inlineShellSignals(
     sid: String,
     invocationId: String,
     callId: String,
     stderr: Boolean,
 ) = channelFlow {
-    var bytes = 0L
+    // The first registration can have zero bytes (a silent command).
+    var bytes = -1L
     launch(start = CoroutineStart.UNDISPATCHED) {
         collect { sig ->
             if (sig == null) {
@@ -278,7 +295,7 @@ internal fun AsyncTaskCards(
     var fgStdoutBytes by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId) { mutableLongStateOf(0L) }
     var fgStderrBytes by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId) { mutableLongStateOf(0L) }
     var fgLoadedFrom by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId, fgStderr) { mutableLongStateOf(0L) }
-    var fgLoading by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId, fgStderr) { mutableStateOf(false) }
+    var fgStream by remember(activeForegroundShell?.invocationId, activeForegroundShell?.callId, fgStderr) { mutableStateOf(ShellStreamState.Loading) }
 
     LifecycleStartEffect(Unit) {
         visible = true
@@ -310,7 +327,6 @@ internal fun AsyncTaskCards(
         fgStderrBytes = req.stderr.toByteArray().size.toLong()
         fgText = req.stdout
         fgLoadedFrom = 0L
-        fgLoading = req.running && !req.completed
         onConsumeForegroundShell()
     }
 
@@ -441,21 +457,33 @@ internal fun AsyncTaskCards(
         }
     }
 
+    // Do not rely on a final output notification: the daemon releases the
+    // foreground buffer before the tool result arrives in the transcript.
+    LaunchedEffect(activeForegroundShell) {
+        val req = activeForegroundShell ?: return@LaunchedEffect
+        if (!req.running || req.completed) return@LaunchedEffect
+        val finished = vm.uiState.mapNotNull { state ->
+            if (state.activeTarget == target && state.activeSessionId == sid) req.completedFrom(state.events) else null
+        }.first()
+        if (activeForegroundShell == req) activeForegroundShell = finished
+    }
+
     // Foreground inline shell streaming
     LaunchedEffect(visible, activeForegroundShell?.invocationId, activeForegroundShell?.callId, activeForegroundShell?.completed, fgStderr) {
         val req = activeForegroundShell ?: return@LaunchedEffect
         if (!req.running || req.completed) {
-            fgLoading = false
+            fgStdoutBytes = req.stdout.toByteArray().size.toLong()
+            fgStderrBytes = req.stderr.toByteArray().size.toLong()
             fgText = if (fgStderr) req.stderr else req.stdout
             fgLoadedFrom = 0L
             return@LaunchedEffect
         }
         if (!visible) return@LaunchedEffect
-        fgLoading = true
+        fgStream = ShellStreamState.Loading
         val readStderr = fgStderr
         val signals = vm.inlineShellOutput.inlineShellSignals(sid, req.invocationId, req.callId, readStderr)
         signals.first {
-            val res = runCatching {
+            val read = runCatching {
                 vm.readInlineShellOutput(
                     target = target,
                     sid = sid,
@@ -466,9 +494,10 @@ internal fun AsyncTaskCards(
                     limit = INITIAL_LOG_PAGE_BYTES,
                     alignLine = true,
                 )
-            }.getOrNull()
-            if (!isActive || activeForegroundShell?.callId != req.callId || fgStderr != readStderr) return@first true
-            fgLoading = false
+            }
+            if (!isActive || activeForegroundShell != req || fgStderr != readStderr) return@first true
+            fgStream = shellStreamState(read.exceptionOrNull())
+            val res = read.getOrNull()
             if (res != null) {
                 if (res.promoted && res.task != null) {
                     activeForegroundShell = null
@@ -655,7 +684,7 @@ internal fun AsyncTaskCards(
                     stderrBytes = fgStderrBytes,
                     outputText = fgText,
                     loadedFrom = fgLoadedFrom,
-                    loadingOutput = fgLoading,
+                    stream = fgStream,
                     onSelectStream = { useStderr ->
                         if (fgStderr != useStderr) {
                             fgStderr = useStderr
@@ -1120,10 +1149,12 @@ private fun ForegroundShellSheetContent(
     stderrBytes: Long,
     outputText: String,
     loadedFrom: Long,
-    loadingOutput: Boolean,
+    stream: ShellStreamState,
     onSelectStream: (Boolean) -> Unit,
     onClose: () -> Unit,
 ) {
+    val pending = request.running && !request.completed
+    val loadingOutput = pending && stream == ShellStreamState.Loading
     val isDark = LocalStockColors.current.isDark
     val clipboard = LocalClipboardManager.current
     var copied by remember(request.callId, stderr) { mutableStateOf(false) }
@@ -1172,7 +1203,7 @@ private fun ForegroundShellSheetContent(
                 )
                 Text(
                     text = when {
-                        request.running && !request.completed -> "前台实时输出中"
+                        pending -> stream.hint
                         request.timedOut -> "命令执行超时"
                         request.exitCode != null -> "已结束 · exit ${request.exitCode}"
                         else -> "已结束"
@@ -1209,12 +1240,12 @@ private fun ForegroundShellSheetContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val status = when {
-                    request.running && !request.completed -> "running"
+                    pending -> "running"
                     request.timedOut -> "timed_out"
                     request.exitCode != null && request.exitCode != 0 -> "failed"
                     else -> "succeeded"
                 }
-                TaskStatusBadge(status = status, running = request.running && !request.completed)
+                TaskStatusBadge(status = status, running = pending, label = if (pending) stream.label else statusLabelOf(status))
                 request.exitCode?.let { code ->
                     val ok = code == 0
                     Text(
@@ -1523,7 +1554,7 @@ private fun StreamSegmentTab(
 }
 
 @Composable
-private fun TaskStatusBadge(status: String, running: Boolean) {
+private fun TaskStatusBadge(status: String, running: Boolean, label: String = statusLabelOf(status)) {
     val (fg, bg) = when (status) {
         "running", "queued", "reserved" -> Primary to PrimaryContainer.copy(alpha = 0.7f)
         "succeeded" -> Success to SuccessBg
@@ -1554,7 +1585,7 @@ private fun TaskStatusBadge(status: String, running: Boolean) {
             )
         }
         Text(
-            text = statusLabelOf(status),
+            text = label,
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
             color = fg,
         )

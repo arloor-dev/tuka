@@ -553,7 +553,7 @@ impl TukaApp {
         let items = build_slash_commands(
             &trigger.query,
             self.slash_context_snapshot(&target),
-            &self.workspace_context.skills,
+            &self.workspace.context.skills,
         );
         let selected = resolve_selected_index(&items, menu.selected_id.as_deref())?;
         Some((target, trigger, items, selected))

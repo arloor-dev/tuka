@@ -1,0 +1,49 @@
+[
+  {
+    "case_id": "detached",
+    "step": 0,
+    "layer": "L1",
+    "kind": "receipt",
+    "logical_id": "TestAsyncReceiptInTurnDeliveryAndFork",
+    "attempt": 1,
+    "payload": {
+      "calls": 2,
+      "cards": 1,
+      "finished": false
+    },
+    "causes": []
+  },
+  {
+    "case_id": "detached",
+    "step": 1,
+    "layer": "L1",
+    "kind": "idle",
+    "logical_id": "TestAsyncReceiptInTurnDeliveryAndFork",
+    "attempt": 1,
+    "payload": {
+      "calls": 2,
+      "cards": 1,
+      "finished": true,
+      "same": true
+    },
+    "causes": [
+      0
+    ]
+  },
+  {
+    "case_id": "detached",
+    "step": 2,
+    "layer": "L1",
+    "kind": "next",
+    "logical_id": "TestAsyncReceiptInTurnDeliveryAndFork",
+    "attempt": 1,
+    "payload": {
+      "acks": 1,
+      "calls": 3,
+      "notices": 1
+    },
+    "causes": [
+      1
+    ]
+  }
+]

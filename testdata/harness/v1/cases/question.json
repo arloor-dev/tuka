@@ -1,0 +1,25 @@
+{
+  "case_id": "question",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "ask",
+    "resume and ask",
+    "resume and finish"
+  ],
+  "fault_points": [
+    "restart after input",
+    "parallel sibling"
+  ],
+  "observations": [
+    "checkpoint",
+    "checkpoint",
+    "checkpoint",
+    "checkpoint",
+    "checkpoint",
+    "checkpoint"
+  ],
+  "expected": "expected/question.json",
+  "invariants": [
+    "each confirmation once, no duplicate sibling"
+  ]
+}

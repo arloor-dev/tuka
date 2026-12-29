@@ -1,0 +1,26 @@
+{
+  "case_id": "repair",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "a,b,c",
+    "b,text",
+    "a,a,image",
+    "a",
+    "a",
+    "a,late,late"
+  ],
+  "fault_points": [
+    "missing c",
+    "duplicate a",
+    "orphan late"
+  ],
+  "observations": [
+    "repair",
+    "orphan",
+    "orphan"
+  ],
+  "expected": "expected/repair.json",
+  "invariants": [
+    "read-only repair with abort marker"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "case_id": "branch",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "parent",
+    "parent.child"
+  ],
+  "fault_points": [
+    "other branch",
+    "live head"
+  ],
+  "observations": [
+    "branch",
+    "branch"
+  ],
+  "expected": "expected/branch.json",
+  "invariants": [
+    "isolate selected window"
+  ]
+}

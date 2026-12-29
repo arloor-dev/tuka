@@ -134,7 +134,26 @@ relay.example.com:
         X-Forwarded-Proto: "https"
 ```
 
-### 3.3 Android 正式版发布（`android/`）
+### 3.3 Android 与桌面端的更新通道
+
+三端以 `desktop/Cargo.toml` 的 `[package].version` 为准，只发布 `X.Y.Z`（稳定版）与 `X.Y.Z-alpha.N`（N 从 1 起，无前导零）。平台仍放在唯一的 `+` 之后，如 `v0.1.57-alpha.2+macos`、`v0.1.57-alpha.2+windows`、`v0.1.57-alpha.2+android.code.260`。平台独立发布，不要求同一天齐套。Android 共用签名、包名和跨通道全局递增的 `versionCode`；macOS 的 `CFBundleShortVersionString` 只写三段数字，应用内和安装包使用完整版本。
+
+**先更新 Android BFF，再发布支持通道的稳定版客户端，最后启用 Alpha 发版。** 旧 Android 客户端未传 `channel` 时始终只收到稳定版。稳定版仅接收正式版；Alpha 同时接收 Alpha 和正式版。首次没有通道记录时按安装版本初始化，选择保存在本机，转正不退出 Alpha。切换通道立即重新检查，不降级；已安装的 Alpha 可等待新版稳定版。桌面端按 SemVer（忽略平台元数据），Android 按 `versionCode` 比较，均跳过草稿、未知预发布类型、标签和 GitHub 预发布标志冲突及缺少安装包的版本。
+
+三个发布入口使用同一个 [版本规则模块](../scripts/release-version.cjs)。**每次推进只在一个平台指定参数**，其他平台同步对应提交后不带参数跟进；再次传 `--alpha` 会推进序号。下面以 macOS 先发为例，所有命令都带 `--dry-run`，各自基于磁盘当前版本预览，不会累积写入：
+
+```bash
+npm run release:macos -- --alpha --dry-run              # 0.1.56 → 0.1.57-alpha.1；已有 Alpha 时递增 N
+npm run release:windows -- --dry-run                    # 跟随当前版本
+npm run release:apk -- --dry-run                        # 跟随当前版本，只递增 code
+npm run release:macos -- --stable --dry-run             # 仅 Alpha 可用：0.1.57-alpha.3 → 0.1.57
+npm run release:apk -- --bump minor --alpha --dry-run   # 开始下一 minor 的 Alpha
+node --test scripts/release-version.test.cjs
+```
+
+去掉 `--dry-run` 会实际构建、打标签、推送和发布。稳定版可用 `--bump patch|minor|major` 直接发布新版；Alpha 不能只传 `--bump`，必须显式选择 `--stable` 转正或配合 `--alpha` 开始新系列。`--version` 单独指定完整版本，不允许倒退。Android 兼容 `--bump-version`。转正生成新包、新标签和新 Release，不能覆盖原 Alpha。自动生成的稳定版说明以上一条同平台稳定版 Tag 为起点，Alpha 以上一条同平台可用 Tag 为起点；发版前同步 Git 标签。所有 Alpha 使用 `--prerelease --latest=false`，仅 Android 稳定版设置 `--latest`。
+
+#### Android 发布（`android/`）
 
 发布前检查：
 1. 确认本机 `android/local.properties` 已配置正确的 `sdk.dir`，且**不包含**任何 `tukad` Token（APK 严禁内嵌任何 daemon Token）；
@@ -155,7 +174,7 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 2. 执行 `assembleProdRelease`（未提供 `keystore.properties` 时回退使用 `android/debug.keystore`，保持与历史版本同签名以支持覆盖安装）；
 3. 复制产物到 `android/dist/release.apk`；
 4. 提交 `chore(android): release vX.Y.Z+android.code.N`、打 Tag 并推送到 `origin`；
-5. 调用 `gh release create --latest` 在 `arloor-dev/tuka` 创建 GitHub Release 并上传 `release.apk`。手机升级校验仍只比较 `versionCode`。
+5. 按上面的通道规则调用 `gh release create` 在 `arloor-dev/tuka` 创建 GitHub Release 并上传 `release.apk`。手机升级校验仍只比较 `versionCode`。
 
 ### 3.4 Desktop 桌面端打包与发布（`desktop/`）
 
@@ -167,9 +186,9 @@ macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml)
 | Windows | `vX.Y.Z+windows`（兼容旧 `Windows-vX.Y.Z`） | 仅在 Windows 本机手动执行，不使用 GitHub Actions |
 | Android | `vX.Y.Z+android.code.N`（兼容旧 `vX.Y.Z+code.N`） | `npm run release:apk`；升级检查用 `versionCode` |
 
-桌面端默认只补发当前版本尚未存在的平台标签；`--bump` 或 `--version` 可更新共享版本。Android 每次发版都会递增 `versionCode`，因此同一 SemVer 可以发布多个 Android 构建；需要同步递增 SemVer 时使用 `--bump-version`。
+桌面端默认只补发当前版本尚未存在的平台标签；`--alpha`、`--stable`、`--bump` 或 `--version` 可更新共享版本。Android 每次发版都会递增 `versionCode`，因此同一 SemVer 可以发布多个 Android 构建；需要同步递增 SemVer 时使用 `--bump-version`。
 
-**更新检查与发布仓库**：发布仓库和 Android BFF 默认查询的仓库是 `arloor-dev/tuka`。[桌面更新器](../desktop/src/updater.rs) 的默认 Releases API 和备用网页地址仍指向 `arloor/tuka`；`TUKA_UPDATE_RELEASES_URL` 只覆盖 API 地址。排查更新时应区分发布目标与客户端实际查询地址。
+**更新检查与发布仓库**：桌面端和 Android BFF 默认查询 `arloor-dev/tuka` 的 Releases 列表，按每页 100 条向后查找，避免连续发布 Alpha 挤出稳定版。`TUKA_UPDATE_RELEASES_URL` 只覆盖桌面端 API 地址。Android BFF 缓存候选列表 60 秒，按完整 Tag 下载指定 APK。
 
 本地打包详见 [`docs/architecture.md#4-打包内置工具与平台签名`](architecture.md#4-打包内置工具与平台签名)：
 
@@ -204,11 +223,11 @@ npm run release:windows -- --dry-run
 
 脚本 [`scripts/release-windows.mjs`](../scripts/release-windows.mjs) 会依次：
 
-1. 读取 `desktop/Cargo.toml` 的 `[package].version`；只有 `--bump` 或 `--version` 才同时改 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`；
+1. 读取 `desktop/Cargo.toml` 的 `[package].version`；版本变化时同时改 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`；
 2. 调用 [`scripts/bundle-windows.ps1`](../scripts/bundle-windows.ps1) 生成本机 `dist/Tuka`，并写入 `version.txt`；
 3. 用本机 Inno Setup 6（`ISCC.exe`）编译 `dist/release/Tuka-Setup-X.Y.Z-windows-<arch>.exe`，并写 `SHA256SUMS.txt`。安装包按当前用户安装到 `%LOCALAPPDATA%\Programs\Tuka`，创建开始菜单快捷方式，可在「应用」中卸载；
 4. 版本有变化时提交 `chore(windows): release vX.Y.Z+windows`，创建 annotated tag 并推送到 `origin`；
-5. 调用 `gh release create` 上传安装包。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；带 `-` 的版本号标记为 prerelease。
+5. 调用 `gh release create` 上传安装包。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；Alpha 标记为 prerelease。
 
 #### macOS 本地发布（不使用 GitHub Actions）
 
@@ -230,10 +249,10 @@ npm run release:macos -- --dry-run
 
 脚本 [`scripts/release-macos.mjs`](../scripts/release-macos.mjs) 会依次：
 
-1. 读取 `desktop/Cargo.toml` 的 `[package].version`；只有 `--bump` 或 `--version` 才在构建前同步更新 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`（失败自动回滚）；
+1. 读取 `desktop/Cargo.toml` 的 `[package].version`；版本变化时在构建前同步更新 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`（失败自动回滚）；
 2. 调用 [`scripts/bundle-macos.sh`](../scripts/bundle-macos.sh) 构建并签名 `dist/Tuka.app`，打包输出 `dist/release/Tuka-vX.Y.Z-macos-<arch>.dmg`、`dist/release/Tuka-vX.Y.Z-macos-<arch>.zip`，并写入 `dist/release/SHA256SUMS.txt`；
 3. 版本有变化时提交 `chore(macos): release vX.Y.Z+macos`，创建 annotated tag 并推送到 `origin`；
-4. 调用 `gh release create` 上传 `.dmg`、`.zip` 与 `SHA256SUMS.txt`。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；带 `-` 的版本号标记为 prerelease。
+4. 调用 `gh release create` 上传 `.dmg`、`.zip` 与 `SHA256SUMS.txt`。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；Alpha 标记为 prerelease。
 
 ---
 

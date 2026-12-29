@@ -1,0 +1,118 @@
+[
+  {
+    "case_id": "continuation",
+    "step": 0,
+    "layer": "L1",
+    "kind": "empty",
+    "logical_id": "TestResponsesEmptyContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 3,
+      "empty": 1,
+      "outcome": "completed",
+      "side": false,
+      "tools": 1
+    },
+    "causes": []
+  },
+  {
+    "case_id": "continuation",
+    "step": 1,
+    "layer": "L1",
+    "kind": "empty",
+    "logical_id": "TestResponsesEmptyContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 4,
+      "empty": 2,
+      "outcome": "completed",
+      "side": true,
+      "tools": 1
+    },
+    "causes": [
+      0
+    ]
+  },
+  {
+    "case_id": "continuation",
+    "step": 2,
+    "layer": "L1",
+    "kind": "empty",
+    "logical_id": "TestResponsesEmptyContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 4,
+      "empty": 3,
+      "outcome": "error",
+      "side": false,
+      "tools": 1
+    },
+    "causes": [
+      1
+    ]
+  },
+  {
+    "case_id": "continuation",
+    "step": 3,
+    "layer": "L1",
+    "kind": "empty",
+    "logical_id": "TestResponsesEmptyContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 4,
+      "empty": 3,
+      "outcome": "error",
+      "side": true,
+      "tools": 1
+    },
+    "causes": [
+      2
+    ]
+  },
+  {
+    "case_id": "continuation",
+    "step": 4,
+    "layer": "L1",
+    "kind": "search",
+    "logical_id": "TestDoubaoSearchContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 3,
+      "name": "queued-success",
+      "outcome": "completed"
+    },
+    "causes": []
+  },
+  {
+    "case_id": "continuation",
+    "step": 5,
+    "layer": "L1",
+    "kind": "search",
+    "logical_id": "TestDoubaoSearchContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 3,
+      "name": "queued-search-then-empty",
+      "outcome": "completed"
+    },
+    "causes": [
+      4
+    ]
+  },
+  {
+    "case_id": "continuation",
+    "step": 6,
+    "layer": "L1",
+    "kind": "search",
+    "logical_id": "TestDoubaoSearchContinuation",
+    "attempt": 1,
+    "payload": {
+      "calls": 3,
+      "name": "queued-error",
+      "outcome": "error"
+    },
+    "causes": [
+      5
+    ]
+  }
+]

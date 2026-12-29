@@ -31,7 +31,9 @@ sequenceDiagram
 
 **受理、写入历史、执行完成是三个时间点。** 收到 `202` 后即可断开；没收到回执时用原 `operationId` 查询。`input_committed` 表示用户输入已写入历史，不表示工具已成功。错过终帧时重新读取运行快照和历史，不重新提交消息。
 
-代码入口：[客户端协议与派发](../daemon/internal/api/session_runs.go) · [输入与事件同事务登记](../daemon/internal/sessionrun/evidence.go) · [重启恢复](../daemon/internal/sessionrun/recovery.go)。
+客户端消息从队列进入执行时，运行快照的 `active.itemId` 对应提交回执中的 `itemId`。输入写入历史后，`active.committedEventId` 给出正式消息 ID。两者都匹配时可以在 SSE 确认前更新临时气泡。旧版本缺少这些可选字段时，继续用事件流或历史确认。
+
+代码入口：[客户端协议与派发](../crates/tukad-rs/src/api/control.rs) · [输入与事件同事务登记](../crates/tuka-store/src/queue/receipts.rs) · [重启恢复](../crates/tukad-rs/src/api/recovery.rs)。
 
 ## 启用与回退
 
@@ -42,7 +44,9 @@ sequenceDiagram
 
 ## 所有权和存储
 
-`daemon/internal/harness/bootstrap.go` 在 `.runner.lock` 保护下调用 `api.Server.StartSessionRuns`，生产环境同一库只有一个调度者。`sessionrun.Controller` 按 `(app,user,sid)` 管理 FIFO，主聊和各侧聊独立。就绪扫描按会话轮转，非阻塞 wake 配合 5 秒兜底。运行中不占用 SQL 事务；网络、媒体、ADK、等待取消都在写事务外。`runtime` 保留会话写入、防突变和后台提交的互斥职责。
+[Rust 服务](../crates/tukad-rs/src/worker.rs)与[持久队列](../crates/tuka-store/src/queue.rs)共同维护运行状态。以下保留旧版本的调度设计记录，便于解读历史数据。
+
+原宿主在 `.runner.lock` 保护下调用 `api.Server.StartSessionRuns`，生产环境同一库只有一个调度者。`sessionrun.Controller` 按 `(app,user,sid)` 管理 FIFO，主聊和各侧聊独立。就绪扫描按会话轮转，非阻塞 wake 配合 5 秒兜底。运行中不占用 SQL 事务；网络、媒体、ADK、等待取消都在写事务外。`runtime` 保留会话写入、防突变和后台提交的互斥职责。
 
 | SQLite 表 | 持久事实 |
 | --- | --- |
@@ -52,7 +56,7 @@ sequenceDiagram
 | `tuka_run_attempts` | 每次尝试的 run、boot、阶段、结果、输入证据；同一会话至多一个非终态尝试 |
 | `tuka_run_deliveries` | 原目标每段发送前与回执状态；不等价于模型结果 |
 
-`operationId` 标识一次命令，`itemId` 标识一条排队内容，`runId` 标识一次尝试。编辑不换位置；重试被拒的输入会产生新尝试。同轮引导、多次 `Runner.Run` 和 ADK continuation 不换业务 run。已接受的 HITL 答案由原问题恢复 worker 领取 `resume`，不会变成新用户轮次。手动压缩为 `manual_compaction`，不可引导；自动前台压缩属于原轮，idle 提交给前台让路。
+`operationId` 标识一次命令，`itemId` 标识一条排队内容，`runId` 标识一次尝试。编辑不换位置；重试被拒的输入会产生新尝试。同轮引导、多次 `Runner.Run` 和内核续答不换业务 run。已接受的 HITL 答案由原问题恢复 worker 领取 `resume`，不会变成新用户轮次。手动压缩为 `manual_compaction`，不可引导；自动前台压缩属于原轮，idle 提交给前台让路。
 
 `sessionrun.WithInput` 只标记当前执行者的真实首条用户输入。`runtime` 跳过 preview、确认复用等非最终写入，`BindEvents` 的 SQLite 触发器在带 `tuka_run_input_v1` 的事件 INSERT 时同步登记证据。没有按正文、时间或最近事件猜测。fork 剥离来源标记，回滚在原截断事务里调用 `ApplyRollbackTx`，旧操作重放不会再执行。运行结束先清理工具和句柄、释放槽，再结算状态和通知。客户端永远不依据最后一次看到的 `done` 选队首。
 
@@ -63,9 +67,9 @@ sequenceDiagram
 | 路径 | 用法 |
 | --- | --- |
 | `POST /submissions` | `message`、可选 `sessionId,model,mode,chatModel,projectId,images,files`。新会话省略 sid。`202` 表示受理，不是完成。回执含 `operationId,sessionId,itemId,state,revision,sessionReady`，有运行引用时含 `runId`。 |
-| `GET /operations/{op}` | 原操作响应丢失时查询；`preparing` 或 `sessionReady=false` 不可导航。不要生成新 ID 再发。 |
+| `GET /operations/{op}` | 原操作响应丢失时用原 ID 查询。`preparing` 或 `sessionReady=false` 时先不要导航。遇到 `blocked`、`cancelled`、`rolled_back` 或 `deleted` 时停止等待建会话。失败回执可带本次运行的 `error`。 |
 | `POST /operations/{op}/cancel` | 自身有独立操作 ID，路径是目标提交 ID。先于提交到达时建立墓碑；已领取时只停止关联 run。 |
-| `GET /pending-sessions` | 列出本人还没有 ADK 会话行、已暂停且无执行者的首项。仅给操作版本、状态、来源和最多 100 字的客户端消息预览，不输出渠道路由。不是会话详情，不可按此地址追加新输入。 |
+| `GET /pending-sessions` | 列出本人首条输入尚未写入会话历史、已暂停且无执行者的首项。这些记录不提前占用正常会话列表。仅给操作版本、状态、来源和最多 100 字的客户端消息预览，不输出渠道路由。不是会话详情，不可按此地址追加新输入。 |
 | `GET /sessions/{sid}/run-state` | 一致读快照，支持 `ETag` / `If-None-Match` 与 `304`。含实例、boot、epoch、revision、父 sid、gate、暂停、active、queue、问题与动作提示。`queue[].input` 为可见输入，已提交或受限项可能没有正文。 |
 | `POST /sessions/{sid}/queue-actions` | `action` 见下表。修改项目带 `itemId,itemVersion`，会话级操作带 `expectedRevision`，指定活动运行用 `targetRunId`。服务端重新校验，不以按钮可见性授权。 |
 | `POST /sessions/{sid}/cancel`、`/steer` | V1 定向操作带 `targetRunId`；取消等待中的问题带 `targetQuestionId`。回答仍走 `/questions/{requestID}/answer`（相对会话路径）。 |
@@ -75,21 +79,27 @@ sequenceDiagram
 
 | `action` | 行为 |
 | --- | --- |
-| `pause` / `resume` | 仅影响普通待发。Enter、打开页面和联网不恢复，空队列不留暂停。 |
-| `begin_edit` / `save_edit` / `abort_edit` | 开始编辑时的操作 ID 作为私有 `editId`；保存或放弃时带回，保存只改 `message`。租约 15 分钟，失效时暂停，半成品不自动发送。 |
+| `pause` / `resume` | 只影响普通待发。显式暂停可以先于入队，打开页面和重新联网均不会恢复。最后一条移除、发送或转为引导后清空队列暂停，未核对的工具结果仍须单独处理。 |
+| `begin_edit` / `save_edit` / `abort_edit` | 开始编辑时的操作 ID 作为私有 `editId`；保存或放弃时带回，保存只改 `message`。租约 15 分钟。编辑过期后保留原消息并暂停队列，已有暂停原因优先保留。 |
 | `remove` / `send_now` | 移除未执行项，或显式优先一项。不能跳过未决或编辑项；暂停时只放行所选项。 |
 | `retry_blocked` / `retry_previous_model` | 将明确拒绝的输入恢复到原位。后者撤销被拒的模型覆盖；队列仍暂停，检查后再恢复。 |
 | `take_over` | 仅限 `lease_expired` 的远端客户端项，由新认证的受限设备显式接管。保持暂停，派发前重查租约；本机管理员不能用这个动作提升原权限。 |
 | `resolve_review` | 已核对并放弃自动重发，不是重新执行。如确需再做一次，需全新用户操作。 |
-| `convert_to_steer` | 冻结原项，明确接受后才移出 FIFO；不支持附件、Plan 或手动压缩。结果有歧义则待核对。 |
+| `convert_to_steer` | 冻结原项，使用原文及其图片、文件，明确接受后才移出 FIFO；不支持 Plan 或手动压缩。结果有歧义则待核对。 |
 
-正文最多 64 KiB，提交 JSON 上限 128 KiB，附件必须引用已经保存的媒体，拒绝内嵌数据。待发上限每会话 64、每用户 512，按入队记录的媒体字节计每用户上限 1 GiB。旧会话首次接入按需建控制行。
+`features.steerAttachmentsV1` 为真时，`/steer` 与 `queue-actions` 的 `steer` 均接受与普通消息相同的 `images` / `files` 引用，也可以只发附件。附件沿用当前运行的模型能力，校验通过后才打断；待投递通知用 `attachmentCount` 标示附件数，投递后随同一 `runId` 的用户消息回放。旧服务端可能忽略附件字段，连接旧版时请将带附件的消息排队。
+
+正文和实时引导各限 64 KiB（按 UTF-8 字节计），提交 JSON 上限 128 KiB，附件必须引用已经保存的媒体，拒绝内嵌数据。待发上限每会话 64、每用户 512，按入队记录的媒体字节计每用户上限 1 GiB。旧会话首次接入按需建控制行。
 
 ### 流与错误处理
 
 - `/events` 的 `session_run_changed` 是可丢的失效通知，不带队列正文。主侧聊按会话和 `parentSessionId` 路由。接入、重连、切换和活动期校验时补拉快照。仅保留同目标、同 boot、未过期版本和同 run 的临时事件。每个 token 不改 revision。
-- `session` 表示运行进入会话阶段，`input_committed` 才是用户事件写入证据；重连可再次收到同一证据，按运行与事件 ID 去重。`event` 是增量，`done` / `error` 只结束该次尝试。内存缓冲上限 4096 条或 16 MiB，单页最多 128 条。`reset` / `resetRequired` 时重读历史和快照，从新 run 的起点追赶，不沿用旧 cursor。权限裁剪在输出端执行。
-- 即使错过终帧，也可在 `run-state` 快照查看 `lastRunError={runId,code}`。无活动运行时，只检查当前 `historyEpoch` 的最新终态。新运行开始、后续成功或回滚换代后，不再显示旧错误。`delivery_unknown` 表示外发未确认，优先于模型结果显示；先核对原渠道，不自动重发。
+- 置顶、归档或未读标记实际变化时，`session_navigation_updated` 通知客户端刷新主列表或对应的侧聊列表。收到重复、过期的 `readThrough` 不会重放历史。
+- 每次连接都通过 `session` 核对会话、服务启动标识与运行 ID。`input_committed` 和轮询页的 `eventId` 表示用户输入已经写入历史，重连时按运行和事件 ID 去重。每个完整解码的 `event` 前进一格，截断帧留待下次重收。若 SSE 连续中断，客户端从已收到的游标切到 `run_events`，全程只读。
+- 只有游标的 `cursor` 帧可以充当心跳。同一游标也可能下发新的 `pendingQuestion`、`pendingSteers` 和 `earlyToolResults`。缺少这些字段时保留当前状态，显式 `null` 或空数组用于清除对应的卡片。问题状态还可能直接出现在终帧。
+- Rust 服务按运行保留最多 4096 条或 8 MiB 的增量，指定运行时单页最多 128 条。`reset` 或 `resetRequired` 要求重新读取历史和快照。后继运行从零开始，不能沿用前一轮的游标。历史分页按可见事件计数，隐藏的等答记录不占位置。侧聊详情和 Markdown 导出默认只包含分叉后的内容，`includeInherited=1` 可显式包含继承历史。
+- `done` 或 `error` 结束本次流。中断时撤回未提交的临时正文，保留已落库的事件。停止已确认时，原提交及其停止操作均可查到 `cancelled`。等待答复时如何继续见[提问恢复](hitl-question-recovery.md)。
+- 漏收终帧后，可以从会话详情和运行快照读取 `lastRunError` 的 `runId`、`code`、`message` 及可选的重试提示。保存的解释不含上游响应正文。新运行开始或回滚换代后不再显示旧错误。`delivery_unknown` 表示外发未确认，应先核对原渠道，避免重复发送。
 - `400 invalid_argument`：检查固定时间、模式、附件及版本字段。`401/403`：检查认证或原执行权限。`404`：未找到或不可见。`409 stale_revision/stale_run/history_changed/item_claimed`：重新读取，不替用户自动覆盖。`idempotency_conflict`：同 ID 不同内容，先核对原回执。`review_required`：先人工核对。`429 queue_full`：保留草稿并清理或等待。`503 recovering/disabled/unavailable`：检查能力、锁及数据库可用性，不能改用旧接口重投。
 
 ## 故障处理
@@ -104,22 +114,44 @@ sequenceDiagram
 从仓库根运行。macOS 的路径断言用 `TMPDIR=/private/tmp`。桌面原生回归只通过统一 SSH 入口，详见 [Desktop 测试约定](../desktop/references/desktop-app-testing.md)；Android 只在[隔离模拟器](../android/references/android-app-testing.md)执行。
 
 ```sh
-(cd daemon && export TMPDIR=/private/tmp && \
-  go test -gcflags='all=-N -l' -count=1 ./... && \
-  go test -gcflags='all=-N -l' -race -count=20 ./internal/sessionrun ./internal/api -run 'TestSessionRun(Concurrent|Cancel|Queue|Stale|Question|Rollback)' && \
-  (cd adkcontextcompact && go test -gcflags='all=-N -l' -count=1 ./...))
-mkdir -p desktop/target
-(cd daemon && go build -o ../desktop/target/fixture-tukad ./cmd/tukad)
-(cd desktop && cargo check --locked --features timeline-bench && TUKA_DAEMON_BIN="$PWD/target/fixture-tukad" TMPDIR=/private/tmp cargo test --locked --bin tuka)
+python3 scripts/build-tukad.py prepare
+python3 scripts/build-tukad.py test -- -p tuka-store --test desktop --test store
+python3 scripts/build-tukad.py test -- -p tukad-rs --lib
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http
 python3 -m unittest discover -s scripts/desktop_tests
 python3 scripts/test-desktop.py regression --suite session-runs stream terminal --dry-run
 python3 scripts/test-desktop.py smoke
-python3 scripts/test-desktop.py regression --suite session-runs stream terminal
+python3 scripts/test-desktop.py regression --platform all --suite unit session-runs stream
+python3 scripts/test-desktop.py regression --platform windows --suite terminal accessibility async-client
 (cd android && bash gradlew testProdDebugUnitTest assembleProdDebugAndroidTest)
+(
+  cd android && ANDROID_SERIAL=emulator-5576 bash gradlew connectedProdDebugAndroidTest \
+    -Pandroid.testInstrumentationRunnerArguments.class=com.arloor.tuka.core.agent.AgentStreamDeliveryTest
+)
 python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop macos
+python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop windows
+python3 scripts/test-session-runs.py --serial emulator-5576 --ux
 ```
 
-`TestSessionRunNativeFixture` 只由显式编排启用。随机 loopback、独立临时库和授权文件；Android 编排用 `adb reverse`，强停 debug 包后核对不同 PID，再调用 connected 测试并检查 XML 非跳过。不要在个人设备运行。`testdata/session-runs/v1` 是三端共用的匿名契约。下面是定位入口，不是 22 次生产流量回放；同一行可由多个不同层级的断言共同覆盖。
+[原生队列夹具](../scripts/desktop_tests/session_runs.py) 只由显式编排启用，使用随机 loopback、独立临时库和授权文件。Android 编排用 `adb reverse`，强停 debug 包后核对不同 PID，再调用 connected 测试并检查 XML 非跳过。不要在个人设备运行。`testdata/session-runs/v1` 是三端共用的匿名契约。
+
+遇到用户可见的状态不同步，优先从当前 Rust 服务端与原生客户端的回归用例定位。
+
+| 现象 | 对应回归用例 | 关键断言 |
+| --- | --- | --- |
+| 队列清空后再发仍被暂停，或编辑超时后误发 | `tuka-store` 的 `pending_items_and_empty_queues_across_both_stores` 和 `queue` 单测 | 两种存储下空队列释放阻塞，超时草稿等待显式操作 |
+| 回答后另一端仍显示问题，或停止后无法续聊 | `inline_shell_is_observable_only_during_the_call`、`cancelling_live_and_parked_questions_closes_the_run_and_allows_follow_up` 和 Android 的 `SessionRunUxRegressionTest` | 并行工具还在运行时也能回答和取消，问题只关闭一次，后续轮次可启动 |
+| 重启后第二个问题已关，原请求仍在等待 | `cancelling_second_question_after_reopen_closes_the_original_submission`、`cancelling_a_parked_question_settles_both_receipts_despite_concurrent_queue_changes` | 按原 run 结清提交和取消回执 |
+| 并行工具结果不明，另一端一直显示正在停止或待回复 | `stopping_an_uncertain_tool_requires_review_even_after_recovery` 和 `interrupted_batch_retracts_only_an_outstanding_question_once` | 关闭已失效的问题，停止回执转为需核对，重启不重放工具 |
+| 断线后重复输入、漏正文或问题卡片未更新 | Desktop 的 `truncated_frame_reconnects_at_last_decoded_event`、`repeated_disconnects_poll_only_the_undelivered_suffix` 和 Android 的 `SharedRunSyncTest`、`AgentStreamDeliveryTest` | 识别握手和游标缺口，轮询补回缺失事件，输入只确认一次，慢速消费保留结束通知 |
+| 长命令阻塞其他会话 | `concurrent_shells_and_writes_do_not_wait_for_other_sessions` | 同批前后台 Shell 和文件操作重叠执行，同文件写、读、编辑、追加保序，另一会话也能在长命令结束前执行 Shell 和文件写入 |
+| 刚收到结束事件，立即压缩或回滚却提示会话忙 | `controls_wait_for_terminal_notices_but_never_queue_behind_active_work` 和 `citations_and_failed_turn_manual_compaction` | 等上一轮发完结束通知即可操作，真正运行中仍立即拒绝冲突请求 |
+| 其他会话占满执行名额时，移除消息或停止压缩后仍卡住 | `saturated_workers_allow_removal_and_cancellation_before_compaction` | 排队时仍响应移除和暂停，已受理的操作可在获得名额前结清取消回执，不写入新历史 |
+| 订阅前已失败或重启后看不到失败原因 | `quota_explanation_survives_restart_without_retaining_the_upstream_body`、`quick_failure_preserves_the_operation_error_before_streaming` | 回执和快照保留可读原因，不持久化上游原始错误正文 |
+
+### 第一阶段验收记录
+
+以下旧服务端用例名对应 Git 历史。
 
 | 场景 | 复现入口及关键断言 |
 | --- | --- |
@@ -146,10 +178,6 @@ python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop 
 | Q21 | `TestSessionRunStaleRemoteAndDowngrade`、`TestSessionRunQueueClients`、`message_queue`、`SessionRunStateTest`：旧协议忙拒绝、开关冻结、旧项显式导入及不降级重投。 |
 | Q22 | `TestSessionRunStaleWriterAndLimit`、`TestSessionRunDispatcherLock`、`TestSessionRunStaleLeaseAndMissingMedia`：单 writer、文件锁竞争、缺媒体拒绝。 |
 
-### 离线测量
-
-```sh
-(cd daemon && TUKA_RUN_PROFILE=1 TMPDIR=/private/tmp go test -gcflags='all=-N -l' ./internal/api -run '^TestSessionRunProfile$' -count=1 -v)
-```
+### 历史测量（原服务端）
 
 同机同一测试二进制，对比原立即执行入口和 V1 内联领取，60 轮 × 512 B，报告受理、到 runner、到结束的 p50/p95、重连响应体字节、每轮分配、writer 连接池等待和空闲 CPU。一次样本：立即执行到 runner 为 0.401/0.750 ms，V1 为 0.937/2.142 ms；结束分别为 0.608/1.040 和 1.279/2.869 ms；V1 持久受理 0.278/0.708 ms。每轮重连响应体 1339/1482 B、分配 435522/519200 B，两组 writer 等待均为 0，5.5 秒空闲单核 CPU 约 0.012%/0.017%。不是历史版本二进制对比、真实网络/模型时延、RSS 或长稳结论。线上渠道和真实用户数据不用于故障注入。

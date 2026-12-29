@@ -2,7 +2,6 @@
 param(
     [switch]$Demo,
     [switch]$Release,
-    [switch]$SkipGo,
     [string]$OutputDir
 )
 
@@ -67,21 +66,12 @@ try {
     Pop-Location
 }
 
-if ($SkipGo) {
-    $results['go-test'] = @{ status = 'SKIP'; reason = '-SkipGo' }
-} else {
-    Push-Location (Join-Path $repo 'daemon')
-    try {
-        $go = Get-Command go -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($go) {
-            $goArgs = @('test', '-gcflags=all=-N -l', '-count=1', '-timeout=120s', './internal/computeragent/...', './internal/computerclient/...')
-            Invoke-Suite -Name 'go-test' -Executable $go.Source -Arguments $goArgs
-        } else {
-            $results['go-test'] = @{ status = 'FAIL'; reason = 'Go executable was not found' }
-        }
-    } finally {
-        Pop-Location
-    }
+$builder = Join-Path $repo 'scripts/build-tukad.py'
+$daemon = Join-Path $output 'tukad.exe'
+$python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+Invoke-Suite -Name 'daemon-build' -Executable $python -Arguments @($builder, 'build', '--debug', '--output', $daemon)
+if ($results['daemon-build'].status -eq 'PASS') {
+    Invoke-Suite -Name 'computer-client' -Executable $python -Arguments @($builder, 'verify', '--output', $daemon)
 }
 
 $results | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $output 'suites.json') -Encoding UTF8

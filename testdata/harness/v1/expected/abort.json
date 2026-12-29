@@ -1,0 +1,15 @@
+[
+  {
+    "case_id": "abort",
+    "step": 0,
+    "layer": "L1",
+    "kind": "cancel",
+    "logical_id": "TestRetryBackendHonorsCancellationDuringBackoff",
+    "attempt": 1,
+    "payload": {
+      "calls": 1,
+      "cancelled": true
+    },
+    "causes": []
+  }
+]

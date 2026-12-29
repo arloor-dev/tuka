@@ -1,0 +1,29 @@
+[package]
+name = "tuka-provider"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tuka-host.workspace = true
+subtle="2"
+aws-lc-rs = "1.18"
+google-cloud-auth = "1.20"
+rustls-pki-types="1"
+zeroize = { version = "1",features=["derive"] }
+tuka-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+reqwest = { version = "0.13", features = ["json","form","stream","socks","gzip"] }
+base64 = "0.22"
+httpdate = "1"
+tiktoken-rs = "0.12.1"
+tempfile.workspace = true
+chrono = "0.4"
+
+[dev-dependencies]
+axum.workspace = true
+tuka-store.workspace = true

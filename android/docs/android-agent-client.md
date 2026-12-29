@@ -2,6 +2,14 @@
 
 Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时命令和订阅分离，旧目标才通过 `run_sse` 发送消息。断线不等于停止任务：客户端优先续订 `run-stream`，必要时通过 `run_events` 追赶，最终以持久化会话详情和队列快照为准。
 
+## 页面内读取去重
+
+[PageRead](../app/src/main/java/com/arloor/tuka/feature/PageRead.kt) 由 ViewModel 按显示区域分别持有，普通刷新仅复用相同参数的在途请求，完成后再点刷新会重新读取。数据变更通知在每次在途读取期间最多留一次补刷；写后对账不复用写前快照。没有全局 URL 合并或统一重试拦截器。
+
+- 抽屉是扁平列表，按连接目标、搜索词、仅收藏、游标和条数区分。首屏和更多独立；切换筛选、目标或服务端启动代际会取消过期请求及退避。网络错误或 5xx 沿用 1.2 秒和 2.8 秒两次退避，只重试列表 GET，失败保留已有数据。
+- 聊天详情、显示用运行快照、侧聊列表和模型目录独立，区分会话代际、父会话或模型提供商。命令、编辑租约、删除预检和流恢复仍单独读取所需快照。
+- 助手和设置页不共享模型或目标探测请求。定时任务列表与飞书绑定分别并发，不与设置页合并。记忆列表、详情和编辑前的版本校验分开。
+
 ## 目标与接口路径
 
 `AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[TukaTargetStore](../app/src/main/java/com/arloor/tuka/core/agent/TukaTargetStore.kt) 管理用户配置的目标与当前选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。
@@ -33,7 +41,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 3. `POST /api/chat/run_sse` 发送 `message`，可附 `sessionId`、`model`、`mode`、`projectId`、`images`、`files`。新会话省略 `sessionId`，仅新建时传选中的 `projectId`；已有会话沿用绑定的模型提供商。计划模式传 `mode: "plan"`，详见[会话工作产物](../../docs/work-artifacts.md)。
 4. 收到 `session` 帧后，用返回的 `sessionId` 关联本轮事件与会话。生成中再次发送的消息进入 `queuedMessages`，可以编辑或删除；当前轮或恢复流程结束后再续发。
 
-[服务端](../../daemon/internal/api/server.go) 对去除首尾空白的消息按 UTF-8 字节数校验，上限 **64 KiB**，不是固定字符数。文本为空时必须有附件。
+[服务端](../../crates/tukad-rs/src/api.rs) 对去除首尾空白的消息按 UTF-8 字节数校验，上限 **64 KiB**，不是固定字符数。文本为空时必须有附件。
 
 ## SSE 帧
 
@@ -70,7 +78,11 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 
 [SharedRunSync.kt](../app/src/main/java/com/arloor/tuka/feature/agent/SharedRunSync.kt) 对直连和公网中继使用同一策略：
 
-- SSE 意外结束时先显示已接收的增量，不重读历史、不重发消息。每个 `event` 推进一次游标，即使没收到下一帧 `cursor` 也能续订。重复的 `input_committed` 不会重复确认。
+- SSE 意外结束时先显示已接收的增量，不重读历史、不重发消息。每个 `event` 推进一次游标，即使没收到下一帧 `cursor` 也能续订。`input_committed` 和轮询返回的 `eventId` 只确认一次。即使用户事件先到，也会清掉对应的本地占位。
+- 收到运行快照和提交回执后，按 `active.itemId` 匹配本次输入。若 `committedEventId` 已存在，立即用正式事件 ID 替换临时气泡。其他客户端的输入不会确认本机草稿，后续队列消息只显示在待发列表。
+- 握手前兼容当前游标的心跳。绑定运行后，同一游标也可更新问题和并行工具的完成状态。只有游标的帧不会清空卡片或强制刷新正文。终帧和重连后的首个有效页面也会同步这些状态。
+- 提交回答时固定原连接目标，按会话和 `requestId` 隔离提交状态与错误。另一端抢先回答导致 409 时会重新查询等待列表。
+- 共享流、旧版 `run_sse` 和全局 `events` 都在独立读线程上等待接收端腾出空间。UI 繁忙时仍要按序交付正文、问题关闭通知和结束帧，取消订阅时会中断读线程。
 - 分别等待 250 ms、750 ms 重连。连续失败后切换到 1.5 秒一次的轮询；有后续分页时立即追赶。每 4 次追平后利用下一次轮询前的间隔尝试 SSE，首帧最多等 1.5 秒。两种传输串行使用同一个游标，不并发写入。
 - 正常结束或业务错误时校准快照和历史。游标失效或身份不符时不盲目重放；同一轮重置后等待持久化历史，新轮次从零订阅。
 - `adb logcat -s TukaRunSync:I` 可查看连接、重试、降级和恢复（`sse_connected ... probe=true`）记录。只记连接方式、游标、重试间隔和原因类别，不记地址、凭据、异常原文或对话内容。
@@ -101,7 +113,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 
 ## 取消
 
-用户点停止：取消本地 SSE，并 `POST /api/chat/sessions/{id}/cancel`。短暂等待后 `GET` 会话，用持久历史替换，去掉 partial。取消失败也要停本地展示，避免卡在「生成中」。
+共享模式下，有问题卡片时先核对当前 `questionId`，再定向发送 `cancel_question`。普通生成按运行 ID 停止，尚在提交时按操作 ID 取消。停止后用快照与持久历史确认结果。旧模式通过 `POST /api/chat/sessions/{id}/cancel` 停止服务端运行。
 
 ## 附件
 
@@ -110,7 +122,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
    - 输入框粘贴 / 输入法插图 / 拖放：输入框用 `TextFieldState` + `Modifier.contentReceiver`，剪贴板里的图片 URI 走附件上传，文字照常插入。
    - 相机、系统文件选择器。
 2. 图片支持 JPEG、PNG、WebP、GIF；文档类型按 `agentDocumentMimeType` 判断。客户端每轮最多 **4 个附件**（图片与文件合计），单个不超过 **10 MiB**，合计不超过 **20 MiB**，计入上传中的预留字节。
-3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../daemon/internal/localmedia/store.go)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
+3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../crates/tuka-store/src/media.rs)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
 4. `submissions` 或 `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，V1 使用已保存的媒体 URI。不要重复发送文件字节。
 
 ## 设置与会话管理
@@ -132,4 +144,4 @@ Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`。�
 
 在历史用户提问旁选择「回滚并编辑」。向 `POST /api/chat/sessions/{id}/rollback` 提交已保存的用户消息 ID，V1 还提供操作标识、历史代际和队列版本。提交前不清空共享待发；成功后按新会话详情恢复原问题及附件，冲突需重读后重新确认。不能撤销已经产生的外部副作用。
 
-[服务端回滚](../../daemon/internal/api/rollback.go)先检查会话归属和目标，再等待当前生成停止，删除选中用户消息及之后的历史。无效目标返回 400；停止超时（15 秒）或会话忙时返回 409，可稍后重试。回滚不会撤销已执行的工具操作。会话内通过 `memory_write`、`memory_delete` 或在管理界面手动完成的记忆变更也会保留。
+[服务端回滚](../../crates/tukad-rs/src/api/history.rs)先检查会话归属和目标，再等待当前生成停止，删除选中用户消息及之后的历史。无效目标返回 400；停止超时（15 秒）或会话忙时返回 409，可稍后重试。回滚不会撤销已执行的工具操作。会话内通过 `memory_write`、`memory_delete` 或在管理界面手动完成的记忆变更也会保留。

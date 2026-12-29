@@ -14,8 +14,8 @@ use crate::ui::model_icons::{model_logo_badge, model_logo_icon};
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use crate::updater::{
-    DownloadSource, GITHUB_RELEASES_WEB_URL, UpdatePhase, UpdateReleaseInfo, UpdateSnapshot,
-    format_bytes_human, format_published_date,
+    DownloadSource, GITHUB_RELEASES_WEB_URL, UpdateChannel, UpdatePhase, UpdateReleaseInfo,
+    UpdateSnapshot, format_bytes_human, format_published_date,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -4488,6 +4488,7 @@ pub fn render_update_card<T: 'static>(
     auto_check: bool,
     auto_download: bool,
     download_source: DownloadSource,
+    channel: UpdateChannel,
     skipped_version: Option<&str>,
     quarantine_tip_expanded: bool,
     cx: &mut Context<T>,
@@ -4498,6 +4499,7 @@ pub fn render_update_card<T: 'static>(
     on_toggle_auto_check: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_auto_download: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_select_source: impl Fn(&mut T, DownloadSource, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_select_channel: impl Fn(&mut T, UpdateChannel, &mut Window, &mut Context<T>) + Copy + 'static,
     on_skip_version: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + 'static,
     on_dismiss_prev_error: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_fix_command: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
@@ -4507,6 +4509,8 @@ pub fn render_update_card<T: 'static>(
     let is_dark = theme.mode.is_dark();
     let quiet = crate::ui::theme::quiet_text(is_dark);
 
+    let installed_alpha = snapshot.current_version.contains("-alpha.");
+    let waiting_for_stable = installed_alpha && channel == UpdateChannel::Stable;
     let (badge_dot, badge_bg, badge_fg, badge_border, badge_text, badge_spinning) =
         match &snapshot.phase {
             UpdatePhase::Idle => (
@@ -4530,7 +4534,11 @@ pub fn render_update_card<T: 'static>(
                 theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
                 theme.success,
                 theme.success.opacity(0.30),
-                format!("已是最新 v{}", snapshot.current_version),
+                if waiting_for_stable {
+                    "等待下一稳定版".to_string()
+                } else {
+                    format!("已是最新 v{}", snapshot.current_version)
+                },
                 false,
             ),
             UpdatePhase::Available { release } => (
@@ -4665,6 +4673,68 @@ pub fn render_update_card<T: 'static>(
                 ),
         );
     }
+
+    let mut channels = h_flex().gap_1().flex_shrink_0();
+    for (option, id, label) in [
+        (UpdateChannel::Stable, "update-stable", "稳定版"),
+        (UpdateChannel::Alpha, "update-alpha", "尝鲜版 Alpha"),
+    ] {
+        channels = channels.child(
+            Button::new(id)
+                .small()
+                .label(label)
+                .selected(option == channel)
+                .disabled(matches!(snapshot.phase, UpdatePhase::Installing { .. }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_select_channel(this, option, window, cx);
+                })),
+        );
+    }
+    let hint = match channel {
+        UpdateChannel::Alpha => "同时接收稳定版和 Alpha，更新更频繁，可能不稳定。",
+        UpdateChannel::Stable if waiting_for_stable => "不降级，等新的稳定版发布后再更新。",
+        UpdateChannel::Stable => "仅接收正式发布的稳定版。",
+    };
+    card = card.child(
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                a11y_label("update-channel-label", "更新通道")
+                                    .text_sm()
+                                    .font_medium(),
+                            )
+                            .when(installed_alpha, |row| {
+                                row.child(
+                                    div()
+                                        .rounded_full()
+                                        .px_2()
+                                        .text_xs()
+                                        .text_color(theme.warning)
+                                        .bg(theme.warning.opacity(0.13))
+                                        .child("当前为 Alpha"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(hint),
+                    ),
+            )
+            .child(channels),
+    );
 
     card = card.child(
         v_flex()

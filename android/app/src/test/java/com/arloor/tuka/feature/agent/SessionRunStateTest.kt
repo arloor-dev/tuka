@@ -80,10 +80,28 @@ class SessionRunStateTest {
         val confirmed = view.confirmInput("e1")
         assertEquals(listOf(server), mergeIncomingEvent(confirmed.events, server))
         assertEquals(listOf(server), view.copy(events = listOf(input, server)).confirmInput("e1").events)
-        assertEquals(listOf(server), view.copy(events = mergeIncomingEvent(view.events, server)).confirmInput("e1").events)
+        val delivered = view.copy(events = mergeIncomingEvent(view.events, server)).confirmInput("e1")
+        assertEquals(listOf(server), delivered.events)
+        assertNull(delivered.optimisticItemId)
         val queued = view.withRunSnapshot(fixture("expected/snapshot"), "model")
         assertTrue(queued.events.isEmpty())
         assertEquals("item", queued.queuedMessages.single().localId)
+    }
+
+    @Test fun runningSnapshotConfirmsOnlyTheMatchingSubmissionBeforeItsStreamArrives() {
+        val local = AgentEvent(id = "local-1", author = "user", local = true, parts = listOf(AgentPart("text", text = "hold")))
+        val view = ConversationView(events = listOf(local), optimisticItemId = "mine")
+        val active = SessionAttempt("r", "message", "running", itemId = "mine", committedEventId = "e1")
+        val running = fixture<RunSnapshot>("expected/snapshot").copy(queue = emptyList(), active = active)
+        val expected = listOf(local.copy(id = "e1", local = false))
+        val updated = view.withRunSnapshot(running, "model")
+        assertEquals(expected, updated.events)
+        assertNull(updated.optimisticItemId)
+        assertEquals(expected, updated.confirmInput("e1", "mine").events)
+        assertEquals(expected, view.confirmSubmittedInput(active).events)
+        assertEquals(view, view.confirmSubmittedInput(active.copy(committedEventId = null)))
+        assertEquals(view, view.confirmSubmittedInput(active.copy(itemId = "other")))
+        assertEquals(view, view.confirmInput("theirs", "other"))
     }
 
     @Test fun resetOnSameRunWaitsForHistoryAndSuccessorStartsWithFreshStream() {
@@ -109,6 +127,9 @@ class SessionRunStateTest {
         val active = paused.copy(active = SessionAttempt("r", "message", "running", canSteer = true))
         val steer = second.copy(allowedActions = listOf("convert_to_steer", "edit", "remove"))
         assertTrue("convert_to_steer" in active.queueActions(steer))
+        val imageOnly = steer.copy(input = QueueInput(images = listOf(QueueAttachment("x.png", "image/png", "url"))))
+        assertTrue("convert_to_steer" in active.queueActions(imageOnly))
+        assertFalse("convert_to_steer" in active.queueActions(imageOnly.copy(allowedActions = listOf("remove"))))
         assertFalse("convert_to_steer" in active.queueActions(steer.copy(input = QueueInput("x", mode = "plan"))))
         assertFalse("convert_to_steer" in active.copy(questionId = "q").queueActions(steer))
         val hidden = steer.copy(origin = "feishu", input = null)
@@ -125,14 +146,23 @@ class SessionRunStateTest {
         assertFalse("send_now" in paused.copy(queue = listOf(first.copy(state = "editing"), legacy)).queueActions(legacy))
     }
 
-    @Test fun directSteerRequiresPlainTextAndCurrentPermission() {
+    @Test fun directSteerRequiresUploadedAttachmentsAndCurrentPermission() {
         val snapshot = fixture<RunSnapshot>("expected/snapshot").copy(
             active = SessionAttempt("r", "message", "running", canSteer = true), allowedActions = listOf("steer"),
         )
         val ui = AgentUiState(runSnapshot = snapshot, activeSessionId = snapshot.sessionId, running = true)
         assertTrue(ui.canSteer)
         assertFalse(ui.copy(imageUploadsInProgress = 1).canSteer)
-        assertFalse(ui.copy(pendingFiles = listOf(PendingAgentFile("id", "x", "text/plain", "url", 10))).canSteer)
+        val attached = ui.copy(pendingFiles = listOf(PendingAgentFile("id", "x", "text/plain", "url", 10)))
+        assertFalse(attached.canSteer) // Old servers silently ignore attachment fields.
+        val supported = attached.copy(capabilities = TukaCapabilitiesResponse(
+            features = TukaCapabilitiesFeatures(steerAttachmentsV1 = true),
+        ))
+        assertTrue(supported.canSteer)
+        assertFalse(supported.copy(imageUploadsInProgress = 1).canSteer)
+        assertTrue(validSteerText("", supported.hasSteerAttachments))
+        assertFalse(validSteerText("", ui.hasSteerAttachments))
+        assertFalse(validSteerText("/plan", supported.hasSteerAttachments))
         assertFalse(ui.copy(runSnapshot = snapshot.copy(allowedActions = listOf("stop"))).canSteer)
         assertFalse(ui.copy(runSnapshot = snapshot.copy(active = snapshot.active!!.copy(canSteer = false))).canSteer)
         assertTrue(validSteerText("先检查单测"))

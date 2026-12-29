@@ -132,6 +132,13 @@ fn run_label(code: &str) -> &'static str {
         "history_changed" | "stale_revision" | "stale_run" => "会话已变化",
         "session_busy" | "queue_wait" => "会话忙碌",
         "invalid_argument" => "请求参数无效",
+        "conflict" => "会话已变化，请刷新后重试",
+        "auth_required" | "authentication_failed" => "模型服务鉴权失败",
+        "permission_denied" => "模型服务拒绝了请求",
+        "budget_exceeded" | "context_exceeded" => "请求超出模型预算",
+        "output_limit" => "回答达到模型输出上限",
+        "provider_protocol_error" => "模型响应异常",
+        "internal" => "运行出错",
         "queue_full" => "队列已满",
         "disabled" => "共享队列已冻结",
         "recovering" => "服务恢复中",
@@ -220,7 +227,7 @@ impl TukaApp {
             let read = async {
                 api.async_enabled().await;
                 if !api.shared_runs() {
-                    return api.bound_events(&key, None, 0, &tx).await;
+                    return api.poll_run_events(&key, Default::default(), &tx).await;
                 }
                 let (boot, run) = match binding {
                     Some(pair) => pair,
@@ -238,11 +245,22 @@ impl TukaApp {
                     // After history reload, attach at the live tail instead of
                     // the eviction lower bound so a sliding ring does not reset
                     // immediately again.
-                    let page = api.get_run_events(&key, 0).await?;
-                    for ev in page.events {
+                    let mut page = api.get_run_events(&key, 0).await?;
+                    // A queued turn can take over during the reload. Older
+                    // daemons do not identify their session-only snapshots.
+                    if page.reset_required
+                        || (!page.boot_id.is_empty() && page.boot_id != boot)
+                        || (!page.run_id.is_empty() && page.run_id != run)
+                    {
+                        tx.send(RunStreamMessage::Reset(run)).await?;
+                        return Ok(());
+                    }
+                    for ev in std::mem::take(&mut page.events) {
                         tx.send(RunStreamMessage::Event(Box::new(ev))).await?;
                     }
                     cursor = page.next_cursor;
+                    tx.send(RunStreamMessage::Continuation(Box::new(page)))
+                        .await?;
                 }
                 api.stream_run_events(&key, &boot, &run, cursor, tx.clone())
                     .await
@@ -379,7 +397,7 @@ impl TukaApp {
                                 if reload {
                                     if side.is_some() {
                                         this.load_side_chat_detail(&sid, cx);
-                                        this.refresh_side_chats(cx);
+                                        this.load_side_chats(Intent::Changed, cx);
                                         this.send_next_queued_side_chat_message(sid.clone(), cx);
                                     } else {
                                         this.reload_session(sid.clone(), None, cx);
@@ -823,8 +841,12 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let snap = self.shared.snapshots.0.get(sid);
-        let reason = if plan || attachments {
-            "实时引导不支持 Plan 或附件，请按 Enter 排队"
+        let reason = if attachments && !self.api.steer_attachments() {
+            "当前服务端不支持带附件的实时引导，请按 Enter 排队"
+        } else if !self.api.shared_runs() {
+            return true;
+        } else if plan {
+            "实时引导不支持 Plan，请按 Enter 排队"
         } else if self.compacting_sessions.contains(sid) {
             "正在压缩上下文，暂不能实时引导"
         } else if snap.is_none() {
@@ -881,14 +903,12 @@ impl TukaApp {
                 let run = active
                     .filter(|a| a.can_steer && a.kind != "manual_compaction")
                     .ok_or_else(|| anyhow::anyhow!("当前运行不接受实时引导"))?;
-                api.run_action(
-                    &key,
-                    json!({
-                        "action":"steer", "message":req.message, "targetRunId":run.run_id,
-                        "historyEpoch":epoch, "operationId":id
-                    }),
-                )
-                .await
+                let mut body = req.steer_payload();
+                body["action"] = json!("steer");
+                body["targetRunId"] = json!(run.run_id);
+                body["historyEpoch"] = json!(epoch);
+                body["operationId"] = json!(id);
+                api.run_action(&key, body).await
             } else {
                 api.submit_shared(&req, &id, epoch).await.map(|_| ())
             }
@@ -906,7 +926,8 @@ impl TukaApp {
                     }
                     let draft = this.shared.finish_submission(&op, &result);
                     match (result, draft) {
-                        (Ok(()), _) => this.submitted_model(&sid),
+                        (Ok(()), _) if !steer => this.submitted_model(&sid),
+                        (Ok(()), _) => {}
                         (Err(e), Some(req)) => {
                             if this.current_vm.session_id == sid {
                                 this.restore_request(req, window, cx);
@@ -1106,6 +1127,19 @@ impl TukaApp {
     pub(super) fn shared_strip(&self, sid: &str, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let enabled = self.api.shared_runs();
         let snapshot = self.shared.snapshots.0.get(sid);
+        // Detail and the live stream also show a notice next to the failed
+        // turn. Keep queue controls visible without repeating its explanation.
+        let notice = if sid == self.current_vm.session_id {
+            self.run_notices.get(sid)
+        } else {
+            self.right_wb
+                .side_chat_tabs
+                .get(sid)
+                .and_then(|st| st.error.as_ref())
+        };
+        let last_error = snapshot
+            .and_then(|s| s.last_run_error.as_ref())
+            .filter(|e| enabled && (e.message.is_empty() || notice != Some(&e.message)));
         let mut pending = self
             .shared
             .pending
@@ -1118,7 +1152,8 @@ impl TukaApp {
             .iter()
             .filter(|(id, session)| session.as_str() == sid && self.shared.conflict(sid, id))
             .peekable();
-        if snapshot.is_none_or(|s| s.queue.is_empty() && (!enabled || s.last_run_error.is_none()))
+        if snapshot.is_none_or(|s| s.queue.is_empty())
+            && last_error.is_none()
             && pending.peek().is_none()
             && conflicts.peek().is_none()
         {
@@ -1207,9 +1242,12 @@ impl TukaApp {
             .overflow_y_scroll()
             .gap_1()
             .text_xs();
-        if enabled && let Some(error) = snapshot.and_then(|s| s.last_run_error.as_ref()) {
+        if let Some(error) = last_error {
             strip = strip.child(match error.code.as_str() {
                 "delivery_unknown" => "原渠道投递未确认，请先核对，不会自动重发".to_owned(),
+                code if !error.message.trim().is_empty() && error.message != code => {
+                    error.message.clone()
+                }
                 "interrupted" | "needs_review" => {
                     "上次运行中断，请核对历史和已执行的操作".to_owned()
                 }
@@ -1340,10 +1378,7 @@ impl TukaApp {
 
 #[cfg(feature = "timeline-bench")]
 impl TukaApp {
-    pub(crate) fn replay_queue_start(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> tokio::task::JoinHandle<anyhow::Result<String>> {
+    pub(super) fn connect_replay_fixture(&mut self) {
         let path = std::env::var_os("TUKA_RUN_HANDOFF").unwrap();
         let data: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -1354,6 +1389,12 @@ impl TukaApp {
             data_dir: String::new(),
         });
         self.window_visible = true;
+    }
+    pub(crate) fn replay_queue_start(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<String>> {
+        self.connect_replay_fixture();
         let api = self.api.clone();
         cx.notify();
         self.rt.spawn(async move {
@@ -1561,6 +1602,11 @@ mod tests {
             "channel_failed",
             "lease_expired",
             "schedule_failed",
+            "auth_required",
+            "permission_denied",
+            "output_limit",
+            "provider_protocol_error",
+            "budget_exceeded",
         ] {
             assert_ne!(run_label(code), "请核对会话");
         }

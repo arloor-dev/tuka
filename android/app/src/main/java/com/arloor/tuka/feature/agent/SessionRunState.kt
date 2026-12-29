@@ -3,6 +3,7 @@ package com.arloor.tuka.feature.agent
 import com.arloor.tuka.core.agent.RunSnapshot
 import com.arloor.tuka.core.agent.RunStreamEvent
 import com.arloor.tuka.core.agent.QueueItem
+import com.arloor.tuka.core.agent.SessionAttempt
 import com.arloor.tuka.core.agent.TukaCapabilitiesResponse
 
 // Preserve unaccepted local rows across refreshes. An observed daemon row
@@ -74,7 +75,7 @@ internal fun ConversationView.withRunSnapshot(snapshot: RunSnapshot, model: Stri
         running = snapshot.active != null,
         backgroundSyncing = snapshot.active != null,
         queuedMessages = queuedMessages.parkLegacy() + rows,
-    )
+    ).confirmSubmittedInput(snapshot.active)
 }
 
 internal fun RunSnapshot.queueActions(item: QueueItem): Set<String> {
@@ -100,8 +101,8 @@ internal fun RunSnapshot.queueActions(item: QueueItem): Set<String> {
     if (item.origin != "client" || item.input == null) actions.removeAll(setOf("edit", "convert_to_steer", "retry_previous_model"))
     if (item.state != "queued" || active != null || gate != "ready" || !questionId.isNullOrBlank()) actions.remove("send_now")
     if (item.state != "queued" || active?.canSteer != true || !questionId.isNullOrBlank() ||
-        gate != "ready" || item.input?.mode == "plan" || !item.input?.images.isNullOrEmpty() ||
-        !item.input?.files.isNullOrEmpty() || !validSteerText(item.input?.message.orEmpty())
+        gate != "ready" || item.input == null || item.input.mode == "plan" ||
+        !validSteerText(item.input.message, item.input.images.isNotEmpty() || item.input.files.isNotEmpty())
     ) actions.remove("convert_to_steer")
     return actions
 }
@@ -112,20 +113,37 @@ internal fun RunSnapshot.hasEditLeaseFor(previous: QueueItem): Boolean = queue.a
         (it.allowedActions.isEmpty() || "save_edit" in it.allowedActions && "abort_edit" in it.allowedActions)
 }
 
-internal fun validSteerText(text: String): Boolean = text.isNotBlank() &&
+internal fun validSteerText(text: String, hasAttachments: Boolean = false): Boolean =
+    (text.isNotBlank() || hasAttachments) && '\u0000' !in text &&
     text.trim().takeWhile { !it.isWhitespace() } !in setOf("/plan", "/approve", "/keep") &&
     text.toByteArray().size <= 65536
+
+internal val AgentUiState.hasSteerAttachments: Boolean
+    get() = pendingImages.isNotEmpty() || pendingFiles.isNotEmpty()
 
 internal val AgentUiState.canSteer: Boolean
     get() = runSnapshot?.let {
         it.sessionId == activeSessionId && it.active?.canSteer == true && it.questionId.isNullOrBlank() && it.gate == "ready" &&
             (it.allowedActions.isEmpty() || "steer" in it.allowedActions)
     } == true && pendingQuestion == null && !compacting && !isSubmitting && !steering &&
-        pendingImages.isEmpty() && pendingFiles.isEmpty() && imageUploadsInProgress == 0
+        imageUploadsInProgress == 0 && (!hasSteerAttachments || capabilities?.features?.steerAttachmentsV1 == true)
 
-internal fun ConversationView.confirmInput(eventId: String): ConversationView {
+// The HTTP reply and the first running snapshot can arrive in either order.
+// Only bind the local bubble once both identify the same FIFO item.
+internal fun ConversationView.confirmSubmittedInput(active: SessionAttempt?): ConversationView {
+    if (active == null || active.itemId.isNullOrBlank() || active.committedEventId.isNullOrBlank()) return this
+    return confirmInput(active.committedEventId, active.itemId)
+}
+
+internal fun ConversationView.confirmInput(eventId: String, itemId: String? = null): ConversationView {
+    if (!itemId.isNullOrBlank() && itemId != optimisticItemId) return this
     val local = events.indexOfLast { it.local && it.isUser }
-    if (local < 0) return this
+    if (local < 0) {
+        // History or an SSE user event may already have replaced the local row.
+        return if (optimisticItemId != null && events.any { it.id == eventId && it.isUser }) {
+            copy(optimisticItemId = null)
+        } else this
+    }
     val updated = events.toMutableList()
     if (events.any { it.id == eventId }) updated.removeAt(local)
     else updated[local] = updated[local].copy(id = eventId, local = false)

@@ -18,7 +18,7 @@ use gpui::{
 use gpui_base::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
@@ -228,6 +228,29 @@ impl MemoryWorkspaceState {
                 target: MemoryEditTarget::New { .. },
                 ..
             } => None,
+        }
+    }
+
+    // A list refresh can update entry metadata while the open document still
+    // represents an older revision. Keep its saved body and revision together.
+    pub fn saved_note(&self, path: &str) -> Option<(&str, &str)> {
+        match &self.doc {
+            MemoryDocState::Viewing {
+                entry,
+                revision,
+                form,
+                ..
+            } if entry.path == path => Some((&form.body, revision)),
+            MemoryDocState::Editing {
+                target:
+                    MemoryEditTarget::Existing {
+                        entry,
+                        revision,
+                        saved,
+                    },
+                ..
+            } if entry.path == path => Some((&saved.body, revision)),
+            _ => None,
         }
     }
 
@@ -877,9 +900,9 @@ pub struct MemoryPanelCallbacks<T: 'static> {
     pub on_set_category: MemoryCallback<T, String>,
     pub on_save: MemoryAction<T>,
     pub on_reload_conflict: MemoryAction<T>,
-    pub on_delete: MemoryAction<T>,
-    pub on_copy_current_body: MemoryAction<T>,
-    pub on_copy_current_path: MemoryAction<T>,
+    pub on_delete: MemoryCallback<T, (String, String)>,
+    pub on_copy_body: MemoryCallback<T, String>,
+    pub on_copy_path: MemoryCallback<T, String>,
     pub on_open_source_session: MemoryCallback<T, String>,
 }
 
@@ -1328,17 +1351,15 @@ fn render_memory_sidebar<T: 'static>(
                 ),
         );
     } else {
-        let active_path = props.workspace.active_path();
         let entry_count = visible.len();
         for (idx, entry) in visible.iter().copied().enumerate() {
-            let active = active_path == Some(entry.path.as_str());
             let rel_time = (props.format_relative_time)(&entry.updated_at);
             list = list.child(render_memory_row(
                 idx,
                 entry_count,
                 entry,
                 rel_time,
-                active,
+                props.workspace,
                 callbacks,
                 cx,
             ));
@@ -1455,7 +1476,7 @@ fn render_memory_row<T: 'static>(
     entry_count: usize,
     entry: &MemoryEntryView,
     rel_time: String,
-    active: bool,
+    workspace: &MemoryWorkspaceState,
     callbacks: &MemoryPanelCallbacks<T>,
     cx: &mut Context<T>,
 ) -> AnyElement {
@@ -1469,6 +1490,7 @@ fn render_memory_row<T: 'static>(
     let muted = cx.theme().muted_foreground;
     let ring = cx.theme().ring;
 
+    let active = workspace.active_path() == Some(entry.path.as_str());
     let on_select_click = callbacks.on_select_entry.clone();
     let on_select_key = callbacks.on_select_entry.clone();
     let on_step_key = callbacks.on_step_selection.clone();
@@ -1594,7 +1616,54 @@ fn render_memory_row<T: 'static>(
             }),
     );
 
-    row.into_any_element()
+    row.context_menu(memory_note_menu(entry, workspace, callbacks, cx))
+        .into_any_element()
+}
+
+fn memory_note_menu<T: 'static>(
+    entry: &MemoryEntryView,
+    workspace: &MemoryWorkspaceState,
+    callbacks: &MemoryPanelCallbacks<T>,
+    cx: &Context<T>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<T> {
+    let app = cx.entity().downgrade();
+    let copy_body = callbacks.on_copy_body.clone();
+    let copy_path = callbacks.on_copy_path.clone();
+    let delete = callbacks.on_delete.clone();
+    let path = entry.path.clone();
+    let revision = workspace
+        .saved_note(&path)
+        .map(|(_, revision)| revision)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(&entry.revision)
+        .to_owned();
+    let saving = workspace.saving;
+    move |menu, _, _| {
+        let item = |label, icon, callback: &MemoryCallback<T, String>| {
+            let app = app.clone();
+            let callback = callback.clone();
+            let path = path.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| callback(this, path.clone(), window, cx));
+                })
+        };
+        let app = app.clone();
+        let delete = delete.clone();
+        let target = (path.clone(), revision.clone());
+        menu.item(item("复制正文", IconName::Copy, &copy_body))
+            .item(item("复制文件路径", IconName::File, &copy_path))
+            .separator()
+            .item(
+                PopupMenuItem::new("删除记忆")
+                    .icon(IconName::Trash)
+                    .disabled(saving || revision.is_empty())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| delete(this, target.clone(), window, cx));
+                    }),
+            )
+    }
 }
 
 fn render_meta_chip(text: impl Into<SharedString>, accent: Hsla, is_dark: bool) -> AnyElement {
@@ -1934,11 +2003,6 @@ fn render_viewing_detail<T: 'static>(
     };
 
     let on_start_edit = callbacks.on_start_edit.clone();
-    let app_weak = cx.entity().downgrade();
-    let copy_body_cb = callbacks.on_copy_current_body.clone();
-    let copy_path_cb = callbacks.on_copy_current_path.clone();
-    let delete_cb = callbacks.on_delete.clone();
-
     let top_bar = h_flex()
         .h(px(46.))
         .flex_shrink_0()
@@ -2007,36 +2071,7 @@ fn render_viewing_detail<T: 'static>(
                         .small()
                         .icon(Icon::new(IconName::Ellipsis).small())
                         .disabled(props.workspace.saving)
-                        .dropdown_menu(move |menu, _, _| {
-                            let app_body = app_weak.clone();
-                            let app_path = app_weak.clone();
-                            let app_del = app_weak.clone();
-                            let cb_body = copy_body_cb.clone();
-                            let cb_path = copy_path_cb.clone();
-                            let cb_del = delete_cb.clone();
-                            menu.item(PopupMenuItem::new("复制正文").icon(IconName::Copy).on_click(
-                                move |_, window, cx| {
-                                    let _ = app_body.update(cx, |this, cx| {
-                                        cb_body(this, window, cx);
-                                    });
-                                },
-                            ))
-                            .item(PopupMenuItem::new("复制文件路径").icon(IconName::File).on_click(
-                                move |_, window, cx| {
-                                    let _ = app_path.update(cx, |this, cx| {
-                                        cb_path(this, window, cx);
-                                    });
-                                },
-                            ))
-                            .separator()
-                            .item(PopupMenuItem::new("删除记忆").icon(IconName::Trash).on_click(
-                                move |_, window, cx| {
-                                    let _ = app_del.update(cx, |this, cx| {
-                                        cb_del(this, window, cx);
-                                    });
-                                },
-                            ))
-                        }),
+                        .dropdown_menu(memory_note_menu(entry, props.workspace, callbacks, cx)),
                 ),
         );
 
@@ -2246,6 +2281,12 @@ fn render_editing_detail<T: 'static>(
     let on_preview = callbacks.on_toggle_edit_preview.clone();
     let on_save = callbacks.on_save.clone();
     let on_delete = callbacks.on_delete.clone();
+    let delete_target = match target {
+        MemoryEditTarget::Existing {
+            entry, revision, ..
+        } => Some((entry.path.clone(), revision.clone())),
+        MemoryEditTarget::New { .. } => None,
+    };
 
     let save_shortcut = if cfg!(target_os = "macos") {
         "⌘S"
@@ -2335,7 +2376,7 @@ fn render_editing_detail<T: 'static>(
                                 })),
                         ),
                 )
-                .when(!creating, |row| {
+                .when_some(delete_target, |row, target| {
                     row.child(
                         Button::new("memory-edit-delete")
                             .accessibility_id("tuka.settings.memory.edit-delete")
@@ -2345,7 +2386,7 @@ fn render_editing_detail<T: 'static>(
                             .icon(Icon::new(IconName::Trash).xsmall().text_color(muted))
                             .disabled(props.workspace.saving)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                on_delete(this, window, cx);
+                                on_delete(this, target.clone(), window, cx);
                             })),
                     )
                 })
@@ -2881,6 +2922,37 @@ fn render_editing_detail<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_menu_only_reuses_the_target_saved_body_and_revision() {
+        let mut workspace = MemoryWorkspaceState::new();
+        let entry: MemoryEntryView =
+            serde_json::from_str(r#"{"path":"notes/a.md","revision":"new-list-revision"}"#)
+                .unwrap();
+        let saved = MemoryForm {
+            body: "saved A".into(),
+            ..Default::default()
+        };
+        workspace.doc = MemoryDocState::Viewing {
+            entry: entry.clone(),
+            revision: "a1".into(),
+            form: saved.clone(),
+            doc: IncrementalMarkdownDoc::from_complete(&saved.body),
+        };
+        assert_eq!(workspace.saved_note("notes/a.md"), Some(("saved A", "a1")));
+        assert_eq!(workspace.saved_note("notes/b.md"), None);
+        workspace.doc = MemoryDocState::Editing {
+            target: MemoryEditTarget::Existing {
+                entry: Box::new(entry),
+                revision: "a1".into(),
+                saved,
+            },
+            previewing: false,
+            preview_doc: IncrementalMarkdownDoc::from_complete("draft A"),
+        };
+        assert_eq!(workspace.saved_note("notes/a.md"), Some(("saved A", "a1")));
+        assert_eq!(workspace.saved_note("notes/b.md"), None);
+    }
 
     #[test]
     fn splits_frontmatter_body_and_handles_yaml_edge_cases() {

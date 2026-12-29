@@ -1,0 +1,21 @@
+{
+  "case_id": "reset",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "discarded draft",
+    "fresh answer"
+  ],
+  "fault_points": [
+    "error after preview 1"
+  ],
+  "observations": [
+    "preview",
+    "reset",
+    "preview",
+    "answer"
+  ],
+  "expected": "expected/reset.json",
+  "invariants": [
+    "reset before retry, same response"
+  ]
+}

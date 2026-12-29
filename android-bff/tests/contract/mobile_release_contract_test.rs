@@ -17,6 +17,7 @@ async fn app_release_contract_success() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["latestChannel"], "stable");
     assert!(body["data"]["latestVersion"].is_string());
     assert_eq!(body["data"]["currentVersionCode"], 100);
     assert!(body["data"]["latestVersionCode"].is_number());
@@ -60,4 +61,29 @@ async fn app_release_apk_contract_binary_headers() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .contains("release.apk"));
+}
+
+#[tokio::test]
+async fn app_release_channel_contract() {
+    let app = test_app();
+    let (status, body) = request_json(
+        &app,
+        Method::GET,
+        "/api/mobile/app-release?channel=alpha&currentVersion=1.1.0-alpha.3",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["currentVersion"], "1.1.0-alpha.3");
+    assert_eq!(body["data"]["hasUpdate"], true);
+    let (status, _) = request_json(
+        &app,
+        Method::GET,
+        "/api/mobile/app-release?channel=beta",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

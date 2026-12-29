@@ -12,6 +12,8 @@ import com.arloor.tuka.core.model.AppReleaseCheckResult
 import com.arloor.tuka.feature.settings.UpdateApkCleaner
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,6 +25,13 @@ class ApkUpdater(context: Context) {
 
     private val appContext = context.applicationContext
     private val httpClient = OkHttpClient.Builder().build()
+
+    private val activeCall = AtomicReference<okhttp3.Call?>()
+
+    fun cancelUpdate() {
+        activeCall.getAndSet(null)?.cancel()
+        clearPendingInstall()
+    }
 
     private fun pendingPrefs() =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -48,41 +57,52 @@ class ApkUpdater(context: Context) {
             .build()
 
         val updateDir = UpdateApkCleaner.ensureUpdateDir(appContext)
-        val outputFile = File(updateDir, asset.name.ifBlank { "release-${info.latestVersion}.apk" })
+        val outputFile = File.createTempFile("release-", ".apk", updateDir)
+        val call = httpClient.newCall(request)
+        activeCall.set(call)
 
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("下载失败：HTTP ${response.code}")
-            }
-            val body = response.body ?: throw IllegalStateException("下载失败：响应为空")
-            val totalBytes = body.contentLength().takeIf { it > 0 } ?: asset.size
-            body.byteStream().use { input ->
-                outputFile.outputStream().use { output ->
-                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                    var downloadedBytes = 0L
-                    var bytes = input.read(buffer)
-                    var lastProgressTs = 0L
+        try {
+            ensureActive()
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("下载失败：HTTP ${response.code}")
+                }
+                val body = response.body ?: throw IllegalStateException("下载失败：响应为空")
+                val totalBytes = body.contentLength().takeIf { it > 0 } ?: asset.size
+                body.byteStream().use { input ->
+                    outputFile.outputStream().use { output ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        var downloadedBytes = 0L
+                        var bytes = input.read(buffer)
+                        var lastProgressTs = 0L
 
-                    while (bytes >= 0) {
-                        output.write(buffer, 0, bytes)
-                        downloadedBytes += bytes
+                        while (bytes >= 0) {
+                            ensureActive()
+                            output.write(buffer, 0, bytes)
+                            downloadedBytes += bytes
 
-                        val now = System.currentTimeMillis()
-                        if (now - lastProgressTs >= 200L || downloadedBytes == totalBytes) {
-                            withContext(Dispatchers.Main.immediate) {
-                                onProgress(downloadedBytes, totalBytes)
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressTs >= 200L || downloadedBytes == totalBytes) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    onProgress(downloadedBytes, totalBytes)
+                                }
+                                lastProgressTs = now
                             }
-                            lastProgressTs = now
-                        }
 
-                        bytes = input.read(buffer)
+                            bytes = input.read(buffer)
+                        }
                     }
                 }
             }
-        }
 
-        if (outputFile.length() <= 0L) {
-            throw IllegalStateException("下载失败：文件为空")
+            if (outputFile.length() <= 0L) {
+                throw IllegalStateException("下载失败：文件为空")
+            }
+        } catch (error: Throwable) {
+            outputFile.delete()
+            throw error
+        } finally {
+            activeCall.compareAndSet(call, null)
         }
         outputFile
     }

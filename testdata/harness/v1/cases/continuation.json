@@ -1,0 +1,24 @@
+{
+  "case_id": "continuation",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "tool then empty 1/2/3",
+    "search then search/empty"
+  ],
+  "fault_points": [
+    "exhaust"
+  ],
+  "observations": [
+    "empty",
+    "empty",
+    "empty",
+    "empty",
+    "search",
+    "search",
+    "search"
+  ],
+  "expected": "expected/continuation.json",
+  "invariants": [
+    "two continuations per chain"
+  ]
+}

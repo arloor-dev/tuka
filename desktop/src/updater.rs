@@ -22,13 +22,46 @@ pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/arloor-dev/tuka/re
 
 const AUTO_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
-const MAX_RELEASE_PAGES: usize = 3;
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const ERROR_MARKER_FILENAME: &str = "last-install-error.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Alpha,
+}
+
+impl UpdateChannel {
+    pub fn from_version(version: &Version) -> Option<Self> {
+        if version.pre.is_empty() {
+            return Some(Self::Stable);
+        }
+        let n = version.pre.as_str().strip_prefix("alpha.")?;
+        (!n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())).then_some(Self::Alpha)
+    }
+
+    pub fn installed() -> Self {
+        Version::parse(CURRENT_VERSION)
+            .ok()
+            .as_ref()
+            .and_then(Self::from_version)
+            .unwrap_or_default()
+    }
+
+    fn accepts(self, version: &Version) -> bool {
+        match Self::from_version(version) {
+            Some(Self::Stable) => true,
+            Some(Self::Alpha) => self == Self::Alpha,
+            None => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -276,6 +309,7 @@ impl UpdateSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSettings {
+    pub channel: UpdateChannel,
     pub auto_check: bool,
     pub auto_download: bool,
     pub download_source: DownloadSource,
@@ -285,6 +319,7 @@ pub struct UpdateSettings {
 impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
+            channel: UpdateChannel::Stable,
             auto_check: true,
             auto_download: true,
             download_source: DownloadSource::default(),
@@ -324,8 +359,9 @@ struct GitHubAsset {
 
 struct UpdaterState {
     settings: UpdateSettings,
-    etag_page1: Option<String>,
-    cached_page1_release: Option<Option<UpdateReleaseInfo>>,
+    // A subscription is a cancellation token even for rapid Stable → Alpha → Stable changes.
+    epoch: watch::Sender<u64>,
+    cached: Option<(String, Option<UpdateReleaseInfo>)>,
     check_in_flight: bool,
     download_in_flight: bool,
     last_checked_at_unix: Option<i64>,
@@ -416,8 +452,8 @@ impl UpdateManager {
                 mirror_client: Default::default(),
                 state: Mutex::new(UpdaterState {
                     settings: initial_settings,
-                    etag_page1: None,
-                    cached_page1_release: None,
+                    epoch: watch::channel(0).0,
+                    cached: None,
                     check_in_flight: false,
                     download_in_flight: false,
                     last_checked_at_unix: None,
@@ -437,21 +473,40 @@ impl UpdateManager {
         self.inner.rx.clone()
     }
 
-    pub fn update_settings(&self, settings: UpdateSettings) {
+    pub fn update_settings(&self, settings: UpdateSettings) -> bool {
         let mut guard = self.inner.state.lock().unwrap();
+        let changed = guard.settings.channel != settings.channel;
+        if changed && matches!(self.snapshot().phase, UpdatePhase::Installing { .. }) {
+            return false;
+        }
         guard.settings = settings;
+        if changed {
+            guard.epoch.send_modify(|n| *n += 1);
+            guard.cached = None;
+            guard.check_in_flight = false;
+            guard.download_in_flight = false;
+            guard.last_checked_at_unix = None;
+            self.publish(&guard, UpdatePhase::Idle);
+            drop(guard);
+            self.trigger_manual_check();
+        }
+        true
     }
 
     pub fn clear_previous_install_error(&self) {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.previous_install_error = None;
+        self.publish(&guard, self.snapshot().phase);
+    }
+
+    fn validate_target(&self, state: &UpdaterState, release: &UpdateReleaseInfo) -> Result<()> {
+        let version = Version::parse(&release.version)?;
+        if !state.settings.channel.accepts(&version)
+            || !version.cmp_precedence(&self.inner.current_version).is_gt()
         {
-            let mut guard = self.inner.state.lock().unwrap();
-            guard.previous_install_error = None;
+            return Err(anyhow!("该版本不适用于当前更新通道"));
         }
-        let mut snap = self.snapshot();
-        if snap.previous_install_error.is_some() {
-            snap.previous_install_error = None;
-            let _ = self.inner.tx.send(snap);
-        }
+        Ok(())
     }
 
     /// Spawns the process-level background auto-check timer loop.
@@ -508,6 +563,11 @@ impl UpdateManager {
         release: UpdateReleaseInfo,
         downloaded_path: PathBuf,
     ) -> Result<()> {
+        let epoch = {
+            let state = self.inner.state.lock().unwrap();
+            self.validate_target(&state, &release)?;
+            *state.epoch.borrow()
+        };
         if !self.inner.install_target.can_auto_install() {
             let reason = self
                 .inner
@@ -515,10 +575,13 @@ impl UpdateManager {
                 .unsupported_reason()
                 .unwrap_or("当前环境不支持应用内自动安装")
                 .to_string();
-            self.set_phase(UpdatePhase::Error {
-                message: reason.clone(),
-                release: Some(release),
-            });
+            self.set_phase(
+                epoch,
+                UpdatePhase::Error {
+                    message: reason.clone(),
+                    release: Some(release),
+                },
+            );
             return Err(anyhow!(reason));
         }
 
@@ -539,16 +602,24 @@ impl UpdateManager {
                 &expected_sha[..12.min(expected_sha.len())],
                 &actual_sha[..12.min(actual_sha.len())],
             );
-            self.set_phase(UpdatePhase::Error {
-                message: msg.clone(),
-                release: Some(release),
-            });
+            self.set_phase(
+                epoch,
+                UpdatePhase::Error {
+                    message: msg.clone(),
+                    release: Some(release),
+                },
+            );
             return Err(anyhow!(msg));
         }
 
-        self.set_phase(UpdatePhase::Installing {
-            release: release.clone(),
-        });
+        if !self.set_phase(
+            epoch,
+            UpdatePhase::Installing {
+                release: release.clone(),
+            },
+        ) {
+            return Err(anyhow!("更新通道已切换，已取消安装"));
+        }
 
         let target = self.inner.install_target.clone();
         let updates_dir = self.inner.updates_dir.clone();
@@ -561,10 +632,13 @@ impl UpdateManager {
 
         if let Err(err) = result {
             let msg = format!("启动自动安装失败：{err}");
-            self.set_phase(UpdatePhase::Error {
-                message: msg.clone(),
-                release: Some(release),
-            });
+            self.set_phase(
+                epoch,
+                UpdatePhase::Error {
+                    message: msg.clone(),
+                    release: Some(release),
+                },
+            );
             return Err(anyhow!(msg));
         }
 
@@ -572,29 +646,46 @@ impl UpdateManager {
     }
 
     pub(crate) async fn run_check_async(&self, is_background: bool) {
-        {
+        let (channel, epoch, mut cancel, cached, prev_phase) = {
             let mut guard = self.inner.state.lock().unwrap();
-            if guard.check_in_flight || guard.download_in_flight {
-                return;
-            }
-            if matches!(self.snapshot().phase, UpdatePhase::Installing { .. }) {
+            let prev = self.snapshot().phase;
+            if guard.check_in_flight
+                || guard.download_in_flight
+                || matches!(prev, UpdatePhase::Installing { .. })
+            {
                 return;
             }
             guard.check_in_flight = true;
-        }
-
-        let prev_phase = self.snapshot().phase;
-        if !is_background || matches!(prev_phase, UpdatePhase::Idle | UpdatePhase::UpToDate) {
-            self.set_phase(UpdatePhase::Checking);
-        }
-
-        let outcome = self.fetch_latest_platform_release().await;
+            if !is_background || matches!(prev, UpdatePhase::Idle | UpdatePhase::UpToDate) {
+                self.publish(&guard, UpdatePhase::Checking);
+            }
+            (
+                guard.settings.channel,
+                *guard.epoch.borrow(),
+                guard.epoch.subscribe(),
+                guard.cached.clone(),
+                prev,
+            )
+        };
+        let outcome = tokio::select! {
+            _ = cancel.changed() => return,
+            result = self.fetch_latest_platform_release(channel, cached) => result,
+        };
         let now = unix_now();
-
-        let (auto_download_release, next_phase) = {
+        let auto_download_release = {
             let mut guard = self.inner.state.lock().unwrap();
+            if *guard.epoch.borrow() != epoch {
+                return;
+            }
             guard.check_in_flight = false;
-            match outcome {
+            if matches!(self.snapshot().phase, UpdatePhase::Installing { .. }) {
+                return;
+            }
+            let outcome = outcome.map(|(etag, release)| {
+                guard.cached = etag.map(|tag| (tag, release.clone()));
+                release
+            });
+            let (download, phase) = match outcome {
                 Ok(Some(release)) => {
                     guard.last_checked_at_unix = Some(now);
                     let skipped = guard
@@ -602,7 +693,6 @@ impl UpdateManager {
                         .skipped_version
                         .as_deref()
                         .is_some_and(|v| v == release.version);
-                    let cached_path = cached_asset_path(&self.inner.updates_dir, &release);
                     let already_ready = matches!(
                         &prev_phase,
                         UpdatePhase::ReadyToInstall {
@@ -612,19 +702,6 @@ impl UpdateManager {
                     );
                     if already_ready {
                         (None, prev_phase)
-                    } else if cached_path.is_file() {
-                        // Will verify cached file inside run_download_async without re-downloading.
-                        if self.inner.install_target.can_auto_install()
-                            && guard.settings.auto_download
-                            && !(is_background && skipped)
-                        {
-                            (
-                                Some(release.clone()),
-                                UpdatePhase::Available { release },
-                            )
-                        } else {
-                            (None, UpdatePhase::Available { release })
-                        }
                     } else if self.inner.install_target.can_auto_install()
                         && guard.settings.auto_download
                         && !(is_background && skipped)
@@ -665,73 +742,81 @@ impl UpdateManager {
                         )
                     }
                 }
-            }
+            };
+            self.publish(&guard, phase);
+            download
         };
 
-        self.set_phase(next_phase);
-
         if let Some(release) = auto_download_release {
-            let _ = self.run_download_async(release).await;
+            let _ = self.download_for_epoch(release, epoch).await;
         }
     }
 
     pub(crate) async fn run_download_async(&self, release: UpdateReleaseInfo) -> Result<PathBuf> {
-        {
+        let epoch = *self.inner.state.lock().unwrap().epoch.borrow();
+        self.download_for_epoch(release, epoch).await
+    }
+
+    async fn download_for_epoch(&self, release: UpdateReleaseInfo, epoch: u64) -> Result<PathBuf> {
+        let mut cancel = {
             let mut guard = self.inner.state.lock().unwrap();
+            self.validate_target(&guard, &release)?;
+            if *guard.epoch.borrow() != epoch {
+                return Err(anyhow!("更新通道已切换"));
+            }
+            if matches!(self.snapshot().phase, UpdatePhase::Installing { .. }) {
+                return Err(anyhow!("正在安装更新"));
+            }
             if guard.download_in_flight {
                 return Err(anyhow!("已有更新正在下载中"));
             }
             guard.download_in_flight = true;
+            guard.epoch.subscribe()
+        };
+        let result = tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("更新通道已切换，已取消下载")),
+            result = self.download_and_verify_inner(&release, epoch) => result,
+        };
+        let mut guard = self.inner.state.lock().unwrap();
+        if *guard.epoch.borrow() != epoch {
+            return Err(anyhow!("更新通道已切换"));
         }
-
-        let result = self.download_and_verify_inner(&release).await;
-
-        {
-            let mut guard = self.inner.state.lock().unwrap();
-            guard.download_in_flight = false;
-        }
-
-        match result {
-            Ok(path) => {
-                self.set_phase(UpdatePhase::ReadyToInstall {
-                    release,
-                    downloaded_path: path.clone(),
-                });
-                Ok(path)
-            }
+        guard.download_in_flight = false;
+        let phase = match &result {
+            Ok(path) => UpdatePhase::ReadyToInstall {
+                release,
+                downloaded_path: path.clone(),
+            },
             Err(err) => {
                 tracing::warn!(error = %err, version = %release.version, "desktop update download failed");
-                self.set_phase(UpdatePhase::Error {
+                UpdatePhase::Error {
                     message: format!("下载更新失败：{err}"),
                     release: Some(release),
-                });
-                Err(err)
+                }
             }
-        }
+        };
+        self.publish(&guard, phase);
+        result
     }
 
-    async fn download_and_verify_inner(&self, release: &UpdateReleaseInfo) -> Result<PathBuf> {
+    async fn download_and_verify_inner(
+        &self,
+        release: &UpdateReleaseInfo,
+        epoch: u64,
+    ) -> Result<PathBuf> {
         validate_download_url(&release.asset_url, &self.inner.releases_api_url)?;
         let expected_sha = self.resolve_expected_sha256(release).await?;
-
         let final_path = cached_asset_path(&self.inner.updates_dir, release);
         if let Some(parent) = final_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建更新缓存目录失败: {}", parent.display()))?;
         }
-
-        // Reuse an already-downloaded file if its SHA-256 matches.
         if final_path.is_file() {
             let check_path = final_path.clone();
             if let Ok(Ok(existing_sha)) =
                 tokio::task::spawn_blocking(move || compute_file_sha256(&check_path)).await
                 && existing_sha == expected_sha
             {
-                tracing::info!(
-                    version = %release.version,
-                    path = %final_path.display(),
-                    "reusing verified cached update package"
-                );
                 return Ok(final_path);
             }
             let _ = std::fs::remove_file(&final_path);
@@ -739,13 +824,14 @@ impl UpdateManager {
 
         let source = self.inner.state.lock().unwrap().settings.download_source;
         let candidates = source.candidates(&self.inner.releases_api_url, &release.asset_url);
-        self.download_from_sources(release, &expected_sha, &final_path, candidates)
+        self.download_from_sources(epoch, release, &expected_sha, &final_path, candidates)
             .await?;
         Ok(final_path)
     }
 
     async fn download_from_sources(
         &self,
+        epoch: u64,
         release: &UpdateReleaseInfo,
         expected_sha: &str,
         final_path: &Path,
@@ -754,7 +840,7 @@ impl UpdateManager {
         let mut failures = Vec::new();
         for (source, url) in candidates {
             match self
-                .download_package(release, expected_sha, final_path, source, &url)
+                .download_package(epoch, release, expected_sha, final_path, source, &url)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -770,18 +856,22 @@ impl UpdateManager {
 
     async fn download_package(
         &self,
+        epoch: u64,
         release: &UpdateReleaseInfo,
         expected_sha: &str,
         final_path: &Path,
         source: DownloadSource,
         url: &str,
     ) -> Result<()> {
-        self.set_phase(UpdatePhase::Downloading {
-            release: release.clone(),
-            source,
-            downloaded_bytes: 0,
-            total_bytes: (release.asset_size > 0).then_some(release.asset_size),
-        });
+        self.set_phase(
+            epoch,
+            UpdatePhase::Downloading {
+                release: release.clone(),
+                source,
+                downloaded_bytes: 0,
+                total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+            },
+        );
 
         // Only GitHub needs redirects to its release assets CDN. Do not let
         // third-party mirrors redirect the updater to arbitrary destinations.
@@ -822,14 +912,20 @@ impl UpdateManager {
             .content_length()
             .or_else(|| (release.asset_size > 0).then_some(release.asset_size));
         let part_path = final_path.with_extension(format!(
-            "{}.part",
+            "{}.{epoch}.part",
             final_path
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("bin")
         ));
-        let _ = std::fs::remove_file(&part_path);
-
+        // Dropping a cancelled download must clean up the partial file, too.
+        struct PartialFile<'a>(&'a Path);
+        impl Drop for PartialFile<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _cleanup = PartialFile(&part_path);
         let mut file = std::fs::File::create(&part_path)
             .with_context(|| format!("创建临时下载文件失败: {}", part_path.display()))?;
         let mut hasher = Sha256::new();
@@ -849,12 +945,15 @@ impl UpdateManager {
                     || total_bytes.is_some_and(|total| downloaded >= total)
                 {
                     last_emit = Instant::now();
-                    self.set_phase(UpdatePhase::Downloading {
-                        release: release.clone(),
-                        source,
-                        downloaded_bytes: downloaded,
-                        total_bytes,
-                    });
+                    self.set_phase(
+                        epoch,
+                        UpdatePhase::Downloading {
+                            release: release.clone(),
+                            source,
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                        },
+                    );
                 }
             }
             if total_bytes.is_some_and(|total| downloaded != total) {
@@ -867,14 +966,10 @@ impl UpdateManager {
 
         drop(file);
 
-        if let Err(err) = download_result {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(err);
-        }
+        download_result?;
 
         let actual_sha = hex_lower(&hasher.finalize());
         if actual_sha != expected_sha {
-            let _ = std::fs::remove_file(&part_path);
             return Err(anyhow!(
                 "安装包 SHA-256 校验失败（预期 {}…，实际 {}…）",
                 &expected_sha[..12.min(expected_sha.len())],
@@ -883,7 +978,6 @@ impl UpdateManager {
         }
 
         std::fs::rename(&part_path, final_path).with_context(|| {
-            let _ = std::fs::remove_file(&part_path);
             format!(
                 "移动已校验安装包失败: {} -> {}",
                 part_path.display(),
@@ -955,155 +1049,107 @@ impl UpdateManager {
         Ok(client.get(url))
     }
 
-    async fn fetch_latest_platform_release(&self) -> Result<Option<UpdateReleaseInfo>> {
+    async fn fetch_latest_platform_release(
+        &self,
+        channel: UpdateChannel,
+        cached: Option<(String, Option<UpdateReleaseInfo>)>,
+    ) -> Result<(Option<String>, Option<UpdateReleaseInfo>)> {
         if self.inner.platform == PlatformKind::Unsupported {
-            return Ok(None);
+            return Ok((None, None));
         }
-
-        let mut best: Option<(Version, UpdateReleaseInfo)> = None;
-        for page in 1..=MAX_RELEASE_PAGES {
+        let mut etag = None;
+        let mut page = 1;
+        loop {
             let url = build_releases_page_url(&self.inner.releases_api_url, page);
             let mut req = self
                 .api_request(&url)
                 .await?
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
-
-            if page == 1 {
-                let etag = self.inner.state.lock().unwrap().etag_page1.clone();
-                if let Some(etag) = etag {
-                    req = req.header("If-None-Match", etag);
-                }
+            if page == 1
+                && let Some((tag, _)) = &cached
+            {
+                req = req.header("If-None-Match", tag);
             }
-
             let resp = req
                 .send()
                 .await
                 .with_context(|| format!("连接 GitHub Releases API 失败 ({url})"))?;
             let status = resp.status();
-
-            if page == 1 && status == reqwest::StatusCode::NOT_MODIFIED {
-                if let Some(cached) = self.inner.state.lock().unwrap().cached_page1_release.clone() {
-                    return Ok(cached);
-                }
-                // Cache missing despite ETag; clear ETag and retry once without If-None-Match.
-                self.inner.state.lock().unwrap().etag_page1 = None;
-                let retry = self
-                    .api_request(&url)
-                    .await?
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .send()
-                    .await
-                    .context("重试请求 GitHub Releases API 失败")?;
-                return self.handle_releases_response(page, retry, &mut best).await;
+            if page == 1
+                && status == reqwest::StatusCode::NOT_MODIFIED
+                && let Some((tag, info)) = cached
+            {
+                return Ok((Some(tag), info));
+            }
+            if status == reqwest::StatusCode::FORBIDDEN
+                && resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("0")
+            {
+                return Err(anyhow!("GitHub API 请求频率已达上限，请稍后再试"));
+            }
+            if !status.is_success() {
+                return Err(anyhow!("GitHub API 返回 HTTP {}", status.as_u16()));
             }
 
-            let count = self
-                .handle_page_response(page, resp, &mut best)
-                .await?;
-
-            // Once we've found at least one matching platform release on page 1 (or reached the
-            // last page), stop paginating to minimize GitHub API usage.
-            if best.is_some() || count < 100 {
-                break;
+            if page == 1 {
+                etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
             }
-        }
-
-        let result = best.map(|(_, info)| info);
-        self.inner.state.lock().unwrap().cached_page1_release = Some(result.clone());
-        Ok(result)
-    }
-
-    async fn handle_releases_response(
-        &self,
-        page: usize,
-        resp: reqwest::Response,
-        best: &mut Option<(Version, UpdateReleaseInfo)>,
-    ) -> Result<Option<UpdateReleaseInfo>> {
-        let _ = self.handle_page_response(page, resp, best).await?;
-        let result = best.take().map(|(_, info)| info);
-        self.inner.state.lock().unwrap().cached_page1_release = Some(result.clone());
-        Ok(result)
-    }
-
-    async fn handle_page_response(
-        &self,
-        page: usize,
-        resp: reqwest::Response,
-        best: &mut Option<(Version, UpdateReleaseInfo)>,
-    ) -> Result<usize> {
-        let status = resp.status();
-        if status == reqwest::StatusCode::FORBIDDEN
-            && resp
-                .headers()
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok())
-                == Some("0")
-        {
-            return Err(anyhow!("GitHub API 请求频率已达上限，请稍后再试"));
-        }
-        if !status.is_success() {
-            return Err(anyhow!("GitHub API 返回 HTTP {}", status.as_u16()));
-        }
-
-        if page == 1
-            && let Some(etag) = resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-        {
-            self.inner.state.lock().unwrap().etag_page1 = Some(etag.to_string());
-        }
-
-        let releases: Vec<GitHubRelease> = resp
-            .json()
-            .await
-            .context("解析 GitHub Releases 响应 JSON 失败")?;
-        let count = releases.len();
-
-        if let Some((ver, info)) =
-            select_best_update(&releases, &self.inner.current_version, self.inner.platform)
-        {
-            let replace = match best {
-                Some((existing_ver, _)) => ver > *existing_ver,
-                None => true,
-            };
-            if replace {
-                *best = Some((ver, info));
+            let releases: Vec<GitHubRelease> = resp
+                .json()
+                .await
+                .context("解析 GitHub Releases 响应 JSON 失败")?;
+            // Versions advance monotonically per platform. Keep paging past Alpha-only
+            // pages for Stable, but stop as soon as even a current/older match is found.
+            if let Some((version, info)) =
+                select_latest_release(&releases, channel, self.inner.platform)
+            {
+                let newer = version.cmp_precedence(&self.inner.current_version).is_gt();
+                return Ok((etag, newer.then_some(info)));
             }
+            if releases.len() < 100 {
+                return Ok((etag, None));
+            }
+            page += 1;
         }
-
-        Ok(count)
     }
 
-    fn set_phase(&self, phase: UpdatePhase) {
-        let (last_checked_at_unix, previous_install_error) = {
-            let guard = self.inner.state.lock().unwrap();
-            (
-                guard.last_checked_at_unix,
-                guard.previous_install_error.clone(),
-            )
-        };
-        let next = UpdateSnapshot {
-            current_version: self.inner.current_version.to_string(),
-            can_auto_install: self.inner.install_target.can_auto_install(),
-            install_unsupported_reason: self
-                .inner
-                .install_target
-                .unsupported_reason()
-                .map(str::to_string),
-            macos_quarantine_fix_command: macos_quarantine_fix_command_for_target(
-                self.inner.platform,
-                &self.inner.install_target,
-            ),
-            phase,
-            last_checked_at_unix,
-            previous_install_error,
-        };
-        if *self.inner.rx.borrow() != next {
-            let _ = self.inner.tx.send(next);
+    fn set_phase(&self, epoch: u64, phase: UpdatePhase) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        if *state.epoch.borrow() != epoch {
+            return false;
         }
+        if matches!(phase, UpdatePhase::Installing { .. })
+            && matches!(self.snapshot().phase, UpdatePhase::Installing { .. })
+        {
+            return false;
+        }
+        self.publish(&state, phase);
+        true
+    }
+
+    fn publish(&self, state: &UpdaterState, phase: UpdatePhase) {
+        self.inner.tx.send_if_modified(|snapshot| {
+            if snapshot.phase == phase
+                && snapshot.last_checked_at_unix == state.last_checked_at_unix
+                && snapshot.previous_install_error == state.previous_install_error
+            {
+                return false;
+            }
+            snapshot.phase = phase;
+            snapshot.last_checked_at_unix = state.last_checked_at_unix;
+            snapshot
+                .previous_install_error
+                .clone_from(&state.previous_install_error);
+            true
+        });
     }
 }
 
@@ -1112,13 +1158,11 @@ fn build_releases_page_url(base: &str, page: usize) -> String {
     format!("{base}{sep}per_page=100&page={page}")
 }
 
-fn select_best_update(
+fn select_latest_release(
     releases: &[GitHubRelease],
-    current_version: &Version,
+    channel: UpdateChannel,
     platform: PlatformKind,
 ) -> Option<(Version, UpdateReleaseInfo)> {
-    let allow_prerelease = !current_version.pre.is_empty();
-
     let mut best: Option<(Version, UpdateReleaseInfo)> = None;
     for release in releases {
         if release.draft {
@@ -1127,16 +1171,18 @@ fn select_best_update(
         let Some(version) = parse_platform_release_version(&release.tag_name, platform) else {
             continue;
         };
-        if (release.prerelease || !version.pre.is_empty()) && !allow_prerelease {
+        let is_prerelease = !version.pre.is_empty();
+        if release.prerelease != is_prerelease || !channel.accepts(&version) {
             continue;
         }
         let comparable = version_without_build(&version);
-        if comparable <= *current_version {
-            continue;
-        }
         let version_label = comparable.to_string();
-        let Some(asset) = select_platform_asset(&release.assets, &version_label, platform)
-        else {
+        let Some(asset) = select_platform_asset(
+            &release.assets,
+            &version_label,
+            platform,
+            !release.tag_name.starts_with('v'),
+        ) else {
             continue;
         };
         let sums_url = release
@@ -1199,11 +1245,11 @@ fn parse_legacy_prefixed_version(tag: &str, prefix_lowercase: &str) -> Option<Ve
     if tag.len() <= prefix_lowercase.len() {
         return None;
     }
-    let (head, tail) = tag.split_at(prefix_lowercase.len());
+    let (head, tail) = tag.split_at_checked(prefix_lowercase.len())?;
     if !head.eq_ignore_ascii_case(prefix_lowercase) {
         return None;
     }
-    Version::parse(tail).ok()
+    Version::parse(tail).ok().filter(|v| v.build.is_empty())
 }
 
 fn parse_semver_metadata_version(tag: &str, expected_meta: &str) -> Option<Version> {
@@ -1229,6 +1275,7 @@ fn select_platform_asset<'a>(
     assets: &'a [GitHubAsset],
     version: &str,
     platform: PlatformKind,
+    legacy: bool,
 ) -> Option<&'a GitHubAsset> {
     match platform {
         PlatformKind::WindowsX64 => {
@@ -1237,6 +1284,9 @@ fn select_platform_asset<'a>(
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case(&exact))
                 .or_else(|| {
+                    if !legacy {
+                        return None;
+                    }
                     assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
                         lower.starts_with("tuka-setup-")
@@ -1251,6 +1301,9 @@ fn select_platform_asset<'a>(
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case(&exact))
                 .or_else(|| {
+                    if !legacy {
+                        return None;
+                    }
                     assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
                         lower.starts_with("tuka-setup-")
@@ -1265,6 +1318,9 @@ fn select_platform_asset<'a>(
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case(&exact))
                 .or_else(|| {
+                    if !legacy {
+                        return None;
+                    }
                     assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
                         lower.contains("-macos-arm64") && lower.ends_with(".zip")
@@ -1281,6 +1337,9 @@ fn select_platform_asset<'a>(
                         || a.name.eq_ignore_ascii_case(&exact_x64)
                 })
                 .or_else(|| {
+                    if !legacy {
+                        return None;
+                    }
                     assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
                         (lower.contains("-macos-x86_64") || lower.contains("-macos-x64"))
@@ -2265,7 +2324,7 @@ mod tests {
                     digest: None,
                 }],
             },
-            // Prerelease — ignored for stable users, accepted for prerelease users.
+            // Unsupported prerelease — ignored by both channels.
             GitHubRelease {
                 tag_name: "Windows-v0.1.10-beta.1".into(),
                 name: Some("Tuka Windows v0.1.10-beta.1".into()),
@@ -2424,10 +2483,10 @@ mod tests {
     #[test]
     fn selects_platform_specific_release_and_ignores_android_draft_and_prerelease() {
         let releases = sample_releases();
-        let current = Version::parse("0.1.8").unwrap();
+        let channel = UpdateChannel::Stable;
 
-        let (ver, win) =
-            select_best_update(&releases, &current, PlatformKind::WindowsX64).expect("win update");
+        let (ver, win) = select_latest_release(&releases, channel, PlatformKind::WindowsX64)
+            .expect("win update");
         assert_eq!(ver, Version::parse("0.1.10").unwrap());
         assert_eq!(win.tag_name, "v0.1.10+windows");
         assert_eq!(win.version, "0.1.10");
@@ -2435,8 +2494,8 @@ mod tests {
         assert_eq!(win.expected_sha256.as_deref(), Some("c".repeat(64).as_str()));
 
         // macOS arm64 picks the .zip asset, not .dmg
-        let (mac_ver, mac) =
-            select_best_update(&releases, &current, PlatformKind::MacOsArm64).expect("mac update");
+        let (mac_ver, mac) = select_latest_release(&releases, channel, PlatformKind::MacOsArm64)
+            .expect("mac update");
         assert_eq!(mac_ver, Version::parse("0.1.10").unwrap());
         assert_eq!(mac.tag_name, "v0.1.10+macos");
         assert_eq!(mac.version, "0.1.10");
@@ -2444,28 +2503,108 @@ mod tests {
 
         // Releases lacking the matching CPU arch asset are skipped cleanly.
         assert!(
-            select_best_update(&releases, &current, PlatformKind::WindowsArm64).is_none()
+            !ver.cmp_precedence(&Version::parse("0.1.10").unwrap())
+                .is_gt()
         );
-        assert!(select_best_update(&releases, &current, PlatformKind::MacOsX64).is_none());
-
-        // Already at 0.1.10 -> None for stable user
+        let (newer, _) =
+            select_latest_release(&releases, UpdateChannel::Alpha, PlatformKind::WindowsX64)
+                .unwrap();
         assert!(
-            select_best_update(
-                &releases,
-                &Version::parse("0.1.10").unwrap(),
-                PlatformKind::WindowsX64
-            )
-            .is_none()
+            newer
+                .cmp_precedence(&Version::parse("0.1.10-alpha.3").unwrap())
+                .is_gt()
         );
+    }
 
-        // Prerelease user sees the newer stable 0.1.10 (higher than 0.1.10-beta.1)
-        let (newer_ver, _) = select_best_update(
-            &releases,
-            &Version::parse("0.1.9-beta.1").unwrap(),
+    fn windows_release(version: &str, prerelease: bool) -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": format!("v{version}+windows"), "draft": false, "prerelease": prerelease,
+            "assets": [{"name": format!("Tuka-Setup-{version}-windows-x64.exe"),
+                        "browser_download_url": "https://example.com/setup.exe"}]
+        })
+    }
+
+    #[test]
+    fn alpha_is_opt_in_and_stable_promotion_wins() {
+        let mut releases = vec![
+            windows_release("0.1.56", false),
+            windows_release("0.1.57-alpha.10", true),
+            windows_release("0.1.57-alpha.2", true),
+            windows_release("0.1.58-alpha.1", false),
+            windows_release("0.1.59", true),
+            windows_release("0.1.60-beta.1", true),
+            windows_release("0.1.61-alpha.0", true),
+            windows_release("0.1.62-alpha.1.2", true),
+        ];
+        let best = |rows: &[serde_json::Value], channel| {
+            let releases: Vec<GitHubRelease> =
+                serde_json::from_value(serde_json::json!(rows)).unwrap();
+            select_latest_release(&releases, channel, PlatformKind::WindowsX64)
+                .unwrap()
+                .1
+                .version
+        };
+        assert_eq!(best(&releases, UpdateChannel::Stable), "0.1.56");
+        assert_eq!(best(&releases, UpdateChannel::Alpha), "0.1.57-alpha.10");
+        releases.push(windows_release("0.1.57", false));
+        assert_eq!(best(&releases, UpdateChannel::Alpha), "0.1.57");
+    }
+
+    #[tokio::test]
+    async fn switch_cancels_inflight_alpha_and_finds_stable_beyond_three_pages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let temp = unique_temp_dir("tuka-channel-switch");
+        let manager = UpdateManager::with_config(
+            tokio::runtime::Handle::current(),
+            format!("{base}/releases"),
+            Version::parse("0.1.57-alpha.1").unwrap(),
             PlatformKind::WindowsX64,
-        )
-        .expect("prerelease user should see newer stable");
-        assert_eq!(newer_ver, Version::parse("0.1.10").unwrap());
+            InstallTarget::Unsupported {
+                reason: "test".into(),
+            },
+            temp.clone(),
+            UpdateSettings {
+                channel: UpdateChannel::Alpha,
+                ..Default::default()
+            },
+        );
+        let rows = serde_json::json!([windows_release("0.1.57-alpha.2", true)]);
+        let releases: Vec<GitHubRelease> = serde_json::from_value(rows).unwrap();
+        let (_, mut alpha) =
+            select_latest_release(&releases, UpdateChannel::Alpha, PlatformKind::WindowsX64)
+                .unwrap();
+        alpha.expected_sha256 = Some("a".repeat(64));
+        alpha.asset_url = format!("{base}/blocked");
+        let task = tokio::spawn({
+            let (manager, release) = (manager.clone(), alpha.clone());
+            async move { manager.run_download_async(release).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut blocked, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            blocked.read(&mut buffer).await.unwrap();
+            manager.inner.state.lock().unwrap().cached = Some(("old".into(), Some(alpha.clone())));
+            let mut rx = manager.subscribe();
+            assert!(manager.update_settings(UpdateSettings::default()));
+            assert!(task.await.unwrap().unwrap_err().to_string().contains("通道"));
+            assert!(!manager.set_phase(0, UpdatePhase::Available { release: alpha.clone() }));
+            assert!(manager.launch_installer_for_path(alpha, temp.join("old.exe")).await.is_err());
+            for page in 1..=4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let n = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                assert!(request.contains(&format!("page={page} ")));
+                assert!(!request.to_lowercase().contains("if-none-match"));
+                let body = if page == 4 { vec![windows_release("0.1.57", false)] }
+                    else { vec![windows_release("0.1.58-alpha.1", true); 100] };
+                let body = serde_json::to_string(&body).unwrap();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            rx.wait_for(|s| matches!(s.phase, UpdatePhase::Available { .. })).await.unwrap();
+            assert_eq!(manager.snapshot().available_release().unwrap().version, "0.1.57");
+        }).await.unwrap();
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]
@@ -2632,8 +2771,12 @@ mod tests {
         let temp = unique_temp_dir("tuka-mirror-fallback");
         std::fs::create_dir_all(&temp).unwrap();
         let version = Version::new(0, 1, 8);
-        let (_, mut release) =
-            select_best_update(&sample_releases(), &version, PlatformKind::WindowsX64).unwrap();
+        let (_, mut release) = select_latest_release(
+            &sample_releases(),
+            UpdateChannel::Stable,
+            PlatformKind::WindowsX64,
+        )
+        .unwrap();
         release.asset_size = 4;
         let manager = UpdateManager::with_config(
             tokio::runtime::Handle::current(),
@@ -2650,12 +2793,12 @@ mod tests {
         let path = temp.join("setup.exe");
         let sha = hex_lower(&Sha256::digest(b"real"));
         manager
-            .download_from_sources(&release, &sha, &path, candidates)
+            .download_from_sources(0, &release, &sha, &path, candidates)
             .await
             .unwrap();
         server.await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"real");
-        assert!(!path.with_extension("exe.part").exists());
+        assert!(!path.with_extension("exe.0.part").exists());
         assert!(matches!(
             manager.snapshot().phase,
             UpdatePhase::Downloading { source: Direct, downloaded_bytes: 4, .. }

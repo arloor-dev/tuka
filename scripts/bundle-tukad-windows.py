@@ -18,12 +18,19 @@ def main():
         stage = Path(tmp)
         sdk['prepare']('conpty', stage)
         subprocess.run([sys.executable, ROOT / 'scripts/build-tukad.py', 'build',
-                        '--target', 'windows-amd64', '--output', stage / 'tukad.exe'], check=True)
+                        '--target', 'windows-amd64', '--output', stage / 'tukad.exe',
+                        '--licenses', stage / 'database-licenses.txt'], check=True)
+        runpy.run_path(str(ROOT / 'scripts/bundle-msvc-runtime.py'))['main'](stage)
+        subprocess.run([sys.executable, ROOT / 'scripts/build-tukad.py', 'verify',
+                        '--output', stage / 'tukad.exe'], check=True)
         archive = stage / output.name
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
-            for file in ('tukad.exe', 'conpty.dll', 'OpenConsole.exe'):
-                z.write(stage / file, file)
-            z.write(ROOT / 'daemon/third_party/go-sqlite3/native/windows-amd64/database-licenses.txt', 'database-licenses.txt')
+            for file in stage.iterdir():
+                if file != archive:
+                    z.write(file, file.name)
+            for skill in sorted((ROOT / 'builtin-skills').glob('*/SKILL.md')):
+                if skill.is_file():
+                    z.write(skill, skill.relative_to(ROOT))
             z.write(ROOT / 'desktop/src/terminal/LICENSES.txt', 'terminal-licenses.txt')
         os.replace(archive, output)
     print(output)

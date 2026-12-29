@@ -2,12 +2,14 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -34,6 +36,35 @@ class Matrix(unittest.TestCase):
         with self.assertRaises(AssertionError):
             validate('session-runs', 0, 'PASS: workspace')
         validate('session-runs', 0, 'PASS: native shared queue paused and edited')
+
+    def test_async_client_requires_task_cancellation(self):
+        args = parse('regression --suite async-client session-runs'.split())
+        self.assertEqual(['async-client', 'session-runs'], plan(args, 'windows'))
+        self.assertNotIn('async-client', plan(parse(['regression']), 'windows'))
+        self.assertEqual('async-client', replay_env('async-client')['TUKA_BENCH_VERIFY'])
+        output = 'PASS: native task card opened fixture stdout'
+        with self.assertRaises(AssertionError):
+            validate('async-client', 0, output)
+        validate('async-client', 0, output + ' and confirmed cancellation')
+
+    def test_windows_tunnel_preserves_the_android_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'handoff'
+            original = dict(port=63253, token='fixture')
+            path.write_text(json.dumps(original))
+            copied = []
+
+            def copy(command, **kwargs):
+                self.assertEqual(command[0], 'scp')
+                copied.append(json.loads(Path(command[-2]).read_text()))
+
+            with patch.dict(os.environ, TUKA_RUN_HANDOFF=str(path)), \
+                    patch('subprocess.check_output', return_value=b'51122\r\n'), \
+                    patch('subprocess.run', side_effect=copy), \
+                    cli['tunnel']('windows', 'test', [], ['session-runs']) as forwarding:
+                self.assertEqual(forwarding[-1], '127.0.0.1:51122:127.0.0.1:63253')
+                self.assertEqual(copied, [dict(original, port=51122)])
+                self.assertEqual(json.loads(path.read_text()), original)
 
     def test_smoke(self):
         args = parse(['smoke'])

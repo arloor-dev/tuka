@@ -1,5 +1,6 @@
 pub(crate) mod session_runs;
 mod mcp;
+mod catalog;
 mod callback;
 pub mod connection;
 use crate::api::types::*;
@@ -13,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-// Keep preview transfers within the same object limit as daemon/internal/localmedia.
+// Keep preview transfers within the same object limit as the daemon media store.
 pub(crate) const MAX_MEDIA_BYTES: usize = 50 << 20;
 const SESSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -89,11 +90,58 @@ pub struct OpenCodeUsageSnapshot {
     pub resets_at: [Option<i64>; 3],
 }
 
+// A local request is bound to its endpoint until the server has accepted it.
+// Long-lived SSE bodies do not hold a lease. Never replay a mutation against
+// a restarted process after an ambiguous transport failure.
+struct ApiRequest {
+    inner: RequestBuilder,
+    lease: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl ApiRequest {
+    fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.timeout(timeout);
+        self
+    }
+    fn query<T: serde::Serialize + ?Sized>(mut self, query: &T) -> Self {
+        self.inner = self.inner.query(query);
+        self
+    }
+    fn json<T: serde::Serialize + ?Sized>(mut self, value: &T) -> Self {
+        self.inner = self.inner.json(value);
+        self
+    }
+    fn header(mut self, name: impl AsRef<str>, value: impl ToString) -> Self {
+        self.inner = self.inner.header(name.as_ref(), value.to_string());
+        self
+    }
+    fn multipart(mut self, form: reqwest::multipart::Form) -> Self {
+        self.inner = self.inner.multipart(form);
+        self
+    }
+    fn body(mut self, value: impl Into<reqwest::Body>) -> Self {
+        self.inner = self.inner.body(value);
+        self
+    }
+    async fn send(self) -> reqwest::Result<reqwest::Response> {
+        let result = self.inner.send().await;
+        drop(self.lease);
+        result
+    }
+    #[cfg(test)]
+    fn build(self) -> reqwest::Result<reqwest::Request> {
+        self.inner.build()
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     pub remote: Option<Arc<crate::targets::Remote>>,
     endpoint: Arc<RwLock<DaemonEndpoint>>,
-    local_async: Arc<RwLock<Option<(String, String, bool, bool, String, String)>>>,
+    // Serialize planned sidecar replacements with local HTTP dispatch.
+    maintenance: Arc<tokio::sync::RwLock<()>>,
+    endpoint_epoch: Arc<std::sync::atomic::AtomicU64>,
+    local_async: Arc<RwLock<Option<(String, String, crate::targets::Capabilities)>>>,
 }
 
 impl ApiClient {
@@ -101,8 +149,15 @@ impl ApiClient {
         Self {
             remote: None,
             endpoint: Arc::new(RwLock::new(endpoint)),
+            maintenance: Default::default(),
+            endpoint_epoch: Default::default(),
             local_async: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Held on the database worker until the new endpoint is published.
+    pub(crate) fn begin_conversion(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.maintenance.blocking_write()
     }
 
     pub fn update_endpoint(&self, endpoint: DaemonEndpoint) {
@@ -113,6 +168,9 @@ impl ApiClient {
             let mut current = self.endpoint.write().unwrap();
             let changed = current.base_url != endpoint.base_url || current.token != endpoint.token;
             *current = endpoint;
+            if changed {
+                self.endpoint_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             changed
         };
         if changed {
@@ -126,6 +184,11 @@ impl ApiClient {
 
     pub fn is_managed_local(&self) -> bool {
         self.remote.is_none() && self.endpoint.read().unwrap().managed
+    }
+
+    // Local sidecar replacement and credential rotation need not reconnect the remote.
+    pub(crate) fn read_generation(&self) -> (u64, u64) {
+        (self.generation(), self.endpoint_epoch.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     pub fn endpoint(&self) -> DaemonEndpoint {
@@ -478,38 +541,7 @@ impl ApiClient {
         struct Wrap {
             projects: Vec<Project>,
         }
-        // A single failed bootstrap GET otherwise leaves only the synthetic default workspace.
-        let generation = self.generation();
-        let mut retry = self.remote.is_some();
-        loop {
-            let response = self
-                .request(Method::GET, "/api/chat/projects")
-                .await?
-                .timeout(SESSION_RPC_TIMEOUT)
-                .send()
-                .await;
-            let server_error = response
-                .as_ref()
-                .is_ok_and(|r| r.status().is_server_error());
-            let result = match response {
-                Ok(resp) => Self::check_json::<Wrap>(resp, None).await,
-                Err(err) => Err(err.into()),
-            };
-            let err = match result {
-                Ok(body) => return Ok(body.projects),
-                Err(err) => err,
-            };
-            if !retry
-                || !(server_error || err.is::<reqwest::Error>())
-                || !self.online()
-                || generation != self.generation()
-            {
-                return Err(err);
-            }
-            retry = false;
-            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            anyhow::ensure!(generation == self.generation(), "连接已变更，请刷新");
-        }
+        Ok(self.catalog_get::<Wrap>("/api/chat/projects").await?.projects)
     }
 
     pub async fn save_project(&self, id: &str, name: &str, roots: &[String]) -> Result<Project> {
@@ -722,13 +754,7 @@ impl ApiClient {
         if let Some(cursor) = query.cursor.filter(|cursor| !cursor.is_empty()) {
             first_path.push_str(&format!("&cursor={}", url_encode(cursor)));
         }
-        let resp = self
-            .request(Method::GET, &first_path)
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        let mut result: SessionListResponse = Self::check_json(resp, None).await?;
+        let mut result: SessionListResponse = self.catalog_get(&first_path).await?;
         let mut seen: std::collections::HashSet<_> =
             result.sessions.iter().map(|i| i.id.clone()).collect();
         while !result.next_cursor.is_empty() {
@@ -742,19 +768,11 @@ impl ApiClient {
             } else {
                 break;
             };
-            let resp = self
-                .request(
-                    Method::GET,
-                    &format!(
-                        "{base_path}&limit={next_limit}&cursor={}",
-                        url_encode(&result.next_cursor)
-                    ),
-                )
-                .await?
-                .timeout(SESSION_RPC_TIMEOUT)
-                .send()
-                .await?;
-            let page: SessionListResponse = Self::check_json(resp, None).await?;
+            let path = format!(
+                "{base_path}&limit={next_limit}&cursor={}",
+                url_encode(&result.next_cursor)
+            );
+            let page: SessionListResponse = self.catalog_get(&path).await?;
             if page.next_cursor == result.next_cursor {
                 return Err(anyhow!("任务分页游标未推进"));
             }
@@ -893,13 +911,8 @@ impl ApiClient {
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
-                && !err.message.is_empty()
-            {
-                return Err(anyhow!("{}", err.message));
-            }
-            return Err(anyhow!("answer question failed ({status})"));
+            let error = resp.json::<ErrorView>().await.unwrap_or_default();
+            return Err(session_runs::RunRpcError { status, error }.into());
         }
         Ok(())
     }
@@ -967,14 +980,14 @@ impl ApiClient {
         Err(anyhow!("delete session failed ({status})"))
     }
 
-    pub async fn steer_run(&self, session_id: &str, message: &str) -> Result<SteerRunOutcome> {
+    pub async fn steer_run(&self, session_id: &str, request: &RunSSERequest) -> Result<SteerRunOutcome> {
         let resp = self
             .request(
                 Method::POST,
                 &format!("/api/chat/sessions/{}/steer", url_encode(session_id)),
             )
             .await?
-            .json(&json!({ "message": message }))
+            .json(&request.steer_payload())
             .send()
             .await?;
         let status = resp.status();
@@ -1022,25 +1035,18 @@ impl ApiClient {
         if ep.base_url.is_empty() {
             return false;
         }
-        if let Some((url, token, enabled, ..)) = self.local_async.read().unwrap().as_ref()
+        if let Some((url, token, caps)) = self.local_async.read().unwrap().as_ref()
             && *url == ep.base_url
             && *token == ep.token
         {
-            return *enabled;
+            return caps.features.get("asyncTasksV1") == Some(&true);
         }
         match self.capabilities(false).await {
             Ok(caps) => {
                 let enabled = caps.features.get("asyncTasksV1") == Some(&true);
                 let current = self.endpoint();
                 if current.base_url == ep.base_url && current.token == ep.token {
-                    *self.local_async.write().unwrap() = Some((
-                        ep.base_url,
-                        ep.token,
-                        enabled,
-                        caps.features.get("sessionRunsV1") == Some(&true),
-                        caps.instance_id,
-                        caps.boot_id,
-                    ));
+                    *self.local_async.write().unwrap() = Some((ep.base_url, ep.token, caps));
                 }
                 enabled
             }
@@ -2033,7 +2039,7 @@ impl ApiClient {
         path: &str,
         expected_revision: &str,
         content: Option<&str>,
-    ) -> Result<RequestBuilder> {
+    ) -> Result<ApiRequest> {
         let mut body = json!({ "expectedRevision": expected_revision });
         if let Some(content) = content {
             body["content"] = json!(content);
@@ -2117,6 +2123,7 @@ impl ApiClient {
         if let Some(r) = &self.remote {
             anyhow::ensure!(!info.token.is_empty(), "轮换结果未知，请从目标本机恢复");
             self.endpoint.write().unwrap().token = info.token.clone();
+            self.endpoint_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             r.retry.notify_one();
             if r.remembered.load(std::sync::atomic::Ordering::Acquire) {
                 let key = r.profile.credential_key();
@@ -2525,8 +2532,14 @@ mod tests {
             managed: false,
         });
 
+        let request = RunSSERequest {
+            session_id: Some("sess-1".into()),
+            message: "拖动三列符号".into(),
+            project_id: None, model: None, mode: None, chat_model: None,
+            images: vec![], files: vec![],
+        };
         match client
-            .steer_run("sess-1", "拖动三列符号")
+            .steer_run("sess-1", &request)
             .await
             .expect("queued steer")
         {
@@ -2538,7 +2551,7 @@ mod tests {
         }
 
         match client
-            .steer_run("sess-1", "拖动三列符号")
+            .steer_run("sess-1", &request)
             .await
             .expect("not running steer")
         {
@@ -2691,23 +2704,5 @@ mod tests {
     }
 }
 
-// Run only against TestQuestionClientFixture. No real daemon or user settings.
 #[cfg(test)]
-#[tokio::test]
-#[ignore = "requires isolated cross-client question fixture"]
-async fn start_cross_client_question_fixture() -> Result<()> {
-    let port = std::env::var("TUKA_HITL_FIXTURE_PORT")?.parse::<u16>()?;
-    let api = ApiClient::new(DaemonEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"), token: "q".repeat(32),
-        data_dir: String::new(), managed: false,
-    });
-    let (tx, _rx) = async_channel::unbounded();
-    api.run_sse(RunSSERequest {
-        message: "fixture: choose storage".into(), project_id: None, session_id: None,
-        mode: None, model: None, chat_model: None, images: vec![], files: vec![],
-    }, tx).await?;
-    let questions = api.list_pending_questions().await?;
-    assert_eq!(questions.len(), 1);
-    assert_eq!(questions[0].questions[0].id, "q_db");
-    Ok(())
-}
+mod harness;

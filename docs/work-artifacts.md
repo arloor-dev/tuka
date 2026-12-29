@@ -15,8 +15,8 @@
 
 ## 实现与约束
 
-- `daemon/internal/work` 在 HTTP 交互回合中提供 `write_artifact`、`update_todos` 与 `read_artifact`：
-  - `write_artifact`：写入版本化 Markdown 实施方案。传入 `id` 递增对应文档的版本号，留空 `id` 则新建文档。单次模型响应最多允许一次 `write_artifact`，避免 ADK 并行工具的状态增量互相覆盖。
+- [工作台](../crates/tuka-agent/src/work.rs) 在 HTTP 交互回合中提供 `write_artifact`、`update_todos` 与 `read_artifact`：
+  - `write_artifact`：写入版本化 Markdown 实施方案。传入 `id` 递增对应文档的版本号，留空 `id` 则新建文档。单次模型响应最多允许一次 `write_artifact`，避免并行工具的状态增量互相覆盖。
   - `update_todos`：全量替换 1–24 项任务清单，校验 ID 唯一性与状态合法性（`pending`、`in_progress`、`completed`、`blocked`、`cancelled`；同时最多一项 `in_progress`；`blocked` / `cancelled` 须填 `reason`），单次模型响应最多允许一次 `update_todos`（与 `write_artifact` 独立计数），不与文档或工作模式互锁。
   - `read_artifact`：`read_artifact()` 读取当前会话最新方案，`id` 单独使用时取该文档在本会话最后可见的版本，显式指定 `revision=0` 只读首版，不等于省略版本，`page` 从 1 开始每页 8 份，`path` 读取已发布文件。
 - 为保持 **Prompt Cache 前缀稳定**，Auto 与 Plan 共用相同的 `SystemInstruction` 和工具声明。`work.BeforeModel` 在系统指令中固定提供两种模式的规则。工具循环沿用原始用户消息，前台压缩保留当前调用的首条用户消息。实时引导中断后重新调用 Runner 时，新消息带上本轮的 Plan 标记。下一次独立请求重新判定模式。Plan 的只读要求由提示词约束，服务端不通过 `BeforeTool` 拦截工具调用。
@@ -33,7 +33,7 @@
 - 在桌面端会话 A 打开所需版本，点「复制路径」；在同一本机 `tukad`、同一用户的会话 B 粘贴路径，即可通过 `read_artifact(path=...)` 跨会话读取，或通过 `write_artifact(source_path=...)` 显式导入为新文档。
 - 仅非 Headless 的本机管理连接、默认用户可按路径读取；远程监听、共享代理不暴露本机路径。
 - `<TUKA_DATA_DIR>/artifacts/v1/<owner-key>/<artifact-id>/<type>-v0000-<version-key>.md` 是 UTF-8 正文，旁边的 `.md.json` 是发布标记。先同步临时文件，再通过不覆盖的硬链接发布。
-- `write_artifact` 调用 ADK 工具上下文的 `Artifacts().Save`，返回的 `Version` 就是回执和两端卡片的 `revision`。新文档从 **v0** 开始，历史文档保留已有编号。旧 `workArtifactVersionV1` 和 `activeWorkV1` 事件仍可读取，不补造 v0。首次续写旧文档会核对该 UUID 目录中的历史文件和发布标记；已从旧库和磁盘同时消失的历史占号无法还原。
+- `write_artifact` 使用[产物存储](../crates/tuka-store/src/artifacts.rs)，返回的版本号 就是回执和两端卡片的 `revision`。新文档从 **v0** 开始，历史文档保留已有编号。旧 `workArtifactVersionV1` 和 `activeWorkV1` 事件仍可读取，不补造 v0。首次续写旧文档会核对该 UUID 目录中的历史文件和发布标记；已从旧库和磁盘同时消失的历史占号无法还原。
 - 会话目录只接受已提交的成功回执与同事件的 `ArtifactDelta` 配对。并行读取看不到兄弟工具尚未提交的结果。回滚只撤回事件引用，例如 A 写到 v2 后回滚至 v1，按 ID 无法再读 v2，下一次写入得到 **v3**。撤回全部引用后不能凭 ID 续写；显式本机路径导入是独立权限。删除聊天不删除已发布文件。
 - SQLite 的 `tuka_artifact_versions` 按应用、用户、会话和文件名原子占号，不存正文。失败、回滚和存储删除都不复用旧号。未提交的文件没有 `.md.json`，不能按路径读取；已提交但缺少标记时，重放按哈希补发布。文件丢失时卡片显示 `file_unavailable`；文件被外部修改时读取标记 `externally_modified`。本机可通过 `POST /api/chat/sessions/{sessionID}/artifacts/restore` 按已提交哈希恢复独立副本，不分配新版本。
 

@@ -8,7 +8,7 @@ SUITES = ('build', 'unit', 'driver', 'selection', 'table', 'highlight', 'quote',
 MARKERS = {
     'logs': 'independent shell scrolling and responsive layout',
     'session-runs': 'native shared queue paused and edited',
-    'async-client': 'native task card opened fixture stdout',
+    'async-client': 'native task card opened fixture stdout and confirmed cancellation',
     'terminal': 'terminal, focus, workspace, staging, quote, cleanup',
     'panes': 'isolated timeline and subagent selections',
     'cross': 'cross-screen drag, all 300 blocks',

@@ -2385,7 +2385,9 @@ internal fun AgentChatContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if ((uiState.canSteer || uiState.steering) && !planMode && validSteerText(input.toString())) {
+                    if ((uiState.canSteer || uiState.steering) && !planMode &&
+                        validSteerText(input.toString(), uiState.hasSteerAttachments)
+                    ) {
                         TextButton(
                             enabled = canSend && !uiState.steering,
                             modifier = Modifier.testTag("agent.steer"),

@@ -1,0 +1,32 @@
+[
+  {
+    "case_id": "branch",
+    "step": 0,
+    "layer": "L1",
+    "kind": "branch",
+    "logical_id": "TestFullRewriteSummarizesOnlyTheSelectedBranch",
+    "attempt": 1,
+    "payload": {
+      "branch": "parent",
+      "live": false,
+      "sibling": false
+    },
+    "causes": []
+  },
+  {
+    "case_id": "branch",
+    "step": 1,
+    "layer": "L1",
+    "kind": "branch",
+    "logical_id": "TestFullRewriteSummarizesOnlyTheSelectedBranch",
+    "attempt": 1,
+    "payload": {
+      "branch": "parent.child",
+      "live": false,
+      "sibling": false
+    },
+    "causes": [
+      0
+    ]
+  }
+]

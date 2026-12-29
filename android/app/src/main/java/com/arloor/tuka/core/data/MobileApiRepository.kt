@@ -78,9 +78,10 @@ class MobileApiRepository(
     suspend fun checkAppRelease(
         currentVersion: String,
         currentVersionCode: Int,
+        channel: String = "stable",
     ): AppReleaseCheckResult {
         return safeApiCall {
-            val envelope = apiService.checkAppRelease(currentVersion, currentVersionCode)
+            val envelope = apiService.checkAppRelease(currentVersion, currentVersionCode, channel)
             if (!envelope.ok) {
                 throw ApiException(envelope.message ?: "检查更新失败")
             }

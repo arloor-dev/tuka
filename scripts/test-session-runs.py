@@ -2,7 +2,6 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
@@ -13,7 +12,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--serial', required=True)
 parser.add_argument('--process', action='store_true', help='also force-stop the isolated debug app and verify recovery in a new process')
 parser.add_argument('--desktop', choices=['macos', 'windows'])
+parser.add_argument('--ux',action='store_true',help='run streaming, edit, steer and side-chat UX on a separate fixture')
 args = parser.parse_args()
+if args.ux and (args.desktop or args.process):
+    parser.error('--ux requires a separate fixture')
 if not args.serial.startswith('emulator-'):
     parser.error('isolated emulator required')
 adb = ['adb', '-s', args.serial]
@@ -50,7 +52,7 @@ with fixture(seed=False) as handoff:
             print('PASS: process kill, new PID receipt reconciliation, Activity recreation')
             subprocess.run(adb + ['shell', '-T', f'run-as com.arloor.tuka.debug sh -c "umask 077; cat >files/queue-{port}"'], input=handoff.read_bytes(), check=True)
         prefix = '-Pandroid.testInstrumentationRunnerArguments.'
-        case = 'com.arloor.tuka.feature.agent.SessionRunNativeClientTest'
+        case = 'com.arloor.tuka.feature.agent.' + ('SessionRunUxRegressionTest' if args.ux else 'SessionRunNativeClientTest')
         cmd = gradle + ['connectedProdDebugAndroidTest', prefix+'class='+case, prefix+f'runPort={port}']
         if args.desktop:
             cmd.append(prefix+'desktop=yes')
@@ -69,7 +71,7 @@ with fixture(seed=False) as handoff:
         cases = [t for f in files for t in ET.parse(f).iter('testcase') if t.get('classname') == case]
         if len(cases) != 1 or any(t.find(x) is not None for t in cases for x in ('skipped','failure','error')):
             raise RuntimeError('missing, skipped or failed instrumentation test')
-        print('PASS: Android shared side chat, 1 executed, 0 skipped')
+        print(f'PASS: {case}, 1 executed, 0 skipped')
     finally:
         subprocess.run(adb + ['reverse', '--remove', mapping])
         if subprocess.run(adb + ['shell', 'pm', 'path', 'com.arloor.tuka.debug'], stdout=subprocess.DEVNULL).returncode == 0:

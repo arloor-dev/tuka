@@ -208,6 +208,6 @@ class AuthManagerTest {
         override suspend fun getStocks(): ApiEnvelope<List<StockEntry>> = error("unused")
         override suspend fun saveStocks(stocks: SaveStocksRequest): ApiEnvelope<List<StockEntry>> = error("unused")
         override suspend fun getStockRank(date: String, distinctCode: Boolean, name: String): ApiEnvelope<List<StockRankItem>> = error("unused")
-        override suspend fun checkAppRelease(currentVersion: String, currentVersionCode: Int): ApiEnvelope<AppReleaseCheckResult> = error("unused")
+        override suspend fun checkAppRelease(currentVersion: String, currentVersionCode: Int, channel: String): ApiEnvelope<AppReleaseCheckResult> = error("unused")
     }
 }

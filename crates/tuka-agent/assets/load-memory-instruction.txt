@@ -1,0 +1,4 @@
+
+
+You have memory. You can use it to answer questions. If any questions need
+you to look up the memory, you should call load_memory function with a query.

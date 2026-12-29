@@ -27,6 +27,8 @@ pub struct Snapshot {
 pub struct RunError {
     pub run_id: String,
     pub code: String,
+    #[serde(default)]
+    pub message: String,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -119,13 +121,14 @@ impl Snapshot {
             ("queued", "convert_to_steer") => {
                 client
                     && self.can_steer()
-                    && item.attachments() == 0
                     && item.input["mode"] != "plan"
                     && item.input["message"].as_str().is_some_and(|text| {
                         text.len() <= 65536
+                            && !text.contains('\0')
+                            && (!text.trim().is_empty() || item.attachments() > 0)
                             && !matches!(
                                 text.split_whitespace().next(),
-                                None | Some("/plan" | "/approve" | "/keep")
+                                Some("/plan" | "/approve" | "/keep")
                             )
                     })
             }
@@ -203,6 +206,10 @@ mod tests {
         s.gate = "ready".into();
         assert!(s.item_action(1, "convert_to_steer", true, false));
         s.queue[1].input["images"] = serde_json::json!([{}]);
+        assert!(s.item_action(1, "convert_to_steer", true, false));
+        s.queue[1].input["message"] = serde_json::json!("");
+        assert!(s.item_action(1, "convert_to_steer", true, false));
+        s.queue[1].input["mode"] = serde_json::json!("plan");
         assert!(!s.item_action(1, "convert_to_steer", true, false));
         s.queue[1].origin = "feishu".into();
         assert!(!s.item_action(1, "begin_edit", true, false));

@@ -151,6 +151,13 @@ internal fun formatQueueErrorCode(code: String): String = when (code.trim()) {
     "channel_failed" -> "渠道执行失败"
     "schedule_failed" -> "定时任务执行失败"
     "invalid_argument" -> "请求参数无效"
+    "conflict" -> "会话状态已变化，请刷新后重试"
+    "auth_required", "authentication_failed" -> "模型服务鉴权失败"
+    "permission_denied" -> "模型服务拒绝了请求"
+    "budget_exceeded", "context_exceeded" -> "请求超出模型预算"
+    "output_limit" -> "回答达到模型输出上限"
+    "provider_protocol_error" -> "模型响应异常"
+    "internal" -> "运行出错"
     "unsupported_capability" -> "当前模型不支持此功能"
     "model_unavailable" -> "模型不可用"
     "no_models_configured" -> "尚未配置模型"
@@ -913,9 +920,10 @@ internal fun SessionControls(
 
     Column(modifier = Modifier.fillMaxWidth()) {
     snap?.lastRunError?.takeIf { ui.streamError.isNullOrBlank() && it.runId != ui.dismissedRunErrorId }?.let { error ->
-        val message = when (error.code) {
-            "delivery_unknown" -> "原渠道投递未确认，请先核对历史记录，不会自动重发。"
-            "interrupted", "needs_review" -> "上次运行中断，请核对历史记录和已执行的操作。"
+        val message = when {
+            error.code == "delivery_unknown" -> "原渠道投递未确认，请先核对历史记录，不会自动重发。"
+            error.message.isNotBlank() && error.message != error.code -> error.message
+            error.code == "interrupted" || error.code == "needs_review" -> "上次运行中断，请核对历史记录和已执行的操作。"
             else -> "上次运行未完成 · ${formatQueueErrorCode(error.code)}"
         }
         Row(

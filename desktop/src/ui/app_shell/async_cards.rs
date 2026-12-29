@@ -247,7 +247,8 @@ impl TukaApp {
             || !self.api.online()
             || (self.preferences_path.is_none()
                 && !(cfg!(feature = "timeline-bench")
-                    && self.api.endpoint().base_url == "http://127.0.0.1:24687"
+                    && sid == "async-ui"
+                    && std::env::var_os("TUKA_RUN_HANDOFF").is_some()
                     && std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client")))
         {
             self.task_cards = None;
@@ -3688,14 +3689,10 @@ impl TukaApp {
         &mut self,
         cx: &mut Context<Self>,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-        self.api.update_endpoint(crate::sidecar::DaemonEndpoint {
-            base_url: "http://127.0.0.1:24687".into(),
-            token: "q".repeat(32),
-            managed: false,
-            data_dir: String::new(),
-        });
-        self.current_vm.session_id = "chat".into();
-        self.window_visible = true;
+        self.connect_replay_fixture();
+        self.current_vm.session_id = "async-ui".into();
+        // Exercise live task notices as well as the snapshot fallback.
+        self.start_global_event_listener(cx);
         let api = self.api.clone();
         cx.notify();
         self.rt.spawn(async move {
@@ -3703,7 +3700,7 @@ impl TukaApp {
             api.run_sse(
                 RunSSERequest {
                     message: "native fixture".into(),
-                    session_id: Some("chat".into()),
+                    session_id: Some("async-ui".into()),
                     project_id: None,
                     mode: None,
                     model: None,
@@ -3730,9 +3727,27 @@ impl TukaApp {
         self.open_async_task_workbench_tab(sid, tid, cx);
         true
     }
-    pub(crate) fn replay_async_tail(&self, cx: &App) -> bool {
-        self.task_cards
-            .as_ref()
-            .is_some_and(|v| v.read(cx).output.streams[0].borrow().plain(0..usize::MAX).contains("READY-native"))
+    pub(crate) fn replay_async_stop(&self, stopping: &mut bool, cx: &mut App) -> bool {
+        let Some(cards) = &self.task_cards else {
+            return false;
+        };
+        cards.update(cx, |cards, cx| {
+            let Some(task) = cards.rows.iter().find(|t| t.call_id == "native-task") else {
+                return false;
+            };
+            if *stopping {
+                return task.status == "cancelled" && task.finished_at.is_some();
+            }
+            if task.status == "running"
+                && cards.output.streams[0]
+                    .borrow()
+                    .plain(0..usize::MAX)
+                    .contains("READY-native")
+            {
+                *stopping = true;
+                cards.stop(task.task_id.clone(), cx);
+            }
+            false
+        })
     }
 }

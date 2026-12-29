@@ -1,0 +1,60 @@
+[
+  {
+    "case_id": "reset",
+    "step": 0,
+    "layer": "L1",
+    "kind": "preview",
+    "logical_id": "TestStreamRetryRetractsPreviewEndToEnd",
+    "attempt": 1,
+    "payload": {
+      "bytes": 15,
+      "same_response": true
+    },
+    "causes": []
+  },
+  {
+    "case_id": "reset",
+    "step": 1,
+    "layer": "L1",
+    "kind": "reset",
+    "logical_id": "TestStreamRetryRetractsPreviewEndToEnd",
+    "attempt": 1,
+    "payload": {
+      "bytes": 0,
+      "same_response": true
+    },
+    "causes": [
+      0
+    ]
+  },
+  {
+    "case_id": "reset",
+    "step": 2,
+    "layer": "L1",
+    "kind": "preview",
+    "logical_id": "TestStreamRetryRetractsPreviewEndToEnd",
+    "attempt": 2,
+    "payload": {
+      "bytes": 12,
+      "same_response": true
+    },
+    "causes": [
+      1
+    ]
+  },
+  {
+    "case_id": "reset",
+    "step": 3,
+    "layer": "L1",
+    "kind": "answer",
+    "logical_id": "TestStreamRetryRetractsPreviewEndToEnd",
+    "attempt": 2,
+    "payload": {
+      "bytes": 12,
+      "same_response": true
+    },
+    "causes": [
+      2
+    ]
+  }
+]

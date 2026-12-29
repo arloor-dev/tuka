@@ -6,7 +6,7 @@
 
 同仓核心模块：
 
-- `daemon/`：Go Google ADK v2 引擎（`tukad`）
+- `crates/tukad-rs/`：Rust Agent Runtime 守护进程（`tukad`）
 - `desktop/`：Rust + GPUI 原生桌面客户端
 - `android-bff/`：Rust 移动端 BFF 后端（登录、自选股、人气榜、版本检查）
 

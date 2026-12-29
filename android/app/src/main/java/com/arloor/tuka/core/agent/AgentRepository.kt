@@ -27,10 +27,12 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -394,8 +396,7 @@ class AgentRepository(
 
     suspend fun getSkill(name: String): AgentSkillDetailResponse = AgentSkillDetailResponse(null)
 
-    suspend fun listSchedules(): AgentScheduleListResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun listSchedules(target: TukaTarget = requireTarget()): AgentScheduleListResponse = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/schedules")
             .withTukaAuth(target)
@@ -450,8 +451,7 @@ class AgentRepository(
     }
 
     /** 当前 Tuka 目标的全部长期记忆（元数据，不含正文）。 */
-    suspend fun listMemories(): AgentMemoryListResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun listMemories(target: TukaTarget = requireTarget()): AgentMemoryListResponse = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/memories")
             .withTukaAuth(target)
@@ -504,8 +504,7 @@ class AgentRepository(
             .addPathSegment(path.removePrefix("notes/"))
             .build()
 
-    suspend fun getFeishuBind(): FeishuBindStatus = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun getFeishuBind(target: TukaTarget = requireTarget()): FeishuBindStatus = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/feishu/bind")
             .withTukaAuth(target)
@@ -592,8 +591,7 @@ class AgentRepository(
             ) RunEventsResponse(resetRequired = true, error = page.error) else page
         }
 
-    suspend fun listPendingQuestions(): List<AgentPendingQuestion> = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun listPendingQuestions(target: TukaTarget = requireTarget()): List<AgentPendingQuestion> = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/questions")
             .withTukaAuth(target)
@@ -608,8 +606,8 @@ class AgentRepository(
         status: String,
         answers: List<AgentQuestionAnswer> = emptyList(),
         reason: String = "",
+        target: TukaTarget = requireTarget(),
     ) = withContext(Dispatchers.IO) {
-        val target = requireTarget()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
             .addPathSegment("questions")
@@ -662,8 +660,7 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun setSessionStarred(sessionId: String, starred: Boolean) = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun setSessionStarred(sessionId: String, starred: Boolean, target: TukaTarget = requireTarget()) = withContext(Dispatchers.IO) {
         val payload = buildJsonObject { put("pinned", starred) }.toString()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)
@@ -866,11 +863,13 @@ class AgentRepository(
                         return@Thread
                     }
                     // 本地连接信号：重连后即使没有新事件，也能补齐断线期间的状态变化。
-                    trySend(AgentGlobalEvent(type = "stream_connected"))
+                    // These notifications include one-shot question resolutions.
+                    // Backpressure belongs on the reader thread, never the UI.
+                    trySendBlocking(AgentGlobalEvent(type = "stream_connected")).getOrThrow()
                     readRawSseFrames(source) { _, data ->
                         val evt = runCatching { json.decodeFromString<AgentGlobalEvent>(data) }.getOrNull()
                         if (evt != null && evt.type.isNotBlank()) {
-                            trySend(evt)
+                            trySendBlocking(evt).getOrThrow()
                         }
                     }
                     close()
@@ -920,29 +919,22 @@ class AgentRepository(
                 })
             }
             projectId?.takeIf { it.isNotBlank() && sessionId == null }?.let { put("projectId", it) }
-            if (images.isNotEmpty()) {
-                putJsonArray("images") {
-                    images.forEach { image ->
-                        add(buildJsonObject {
-                            put("name", image.name)
-                            put("mimeType", image.mimeType)
-                            put("url", image.url)
-                        })
-                    }
-                }
-            }
-            if (files.isNotEmpty()) {
-                putJsonArray("files") {
-                    files.forEach { file ->
-                        add(buildJsonObject {
-                            put("name", file.name)
-                            put("mimeType", file.mimeType)
-                            put("url", file.url)
-                        })
-                    }
-                }
-            }
+            putAttachments(images, files)
         }.toString()
+    }
+
+    private fun JsonObjectBuilder.putAttachments(images: List<AgentImageInput>, files: List<AgentFileInput>) {
+        fun reference(name: String, mimeType: String, url: String) = buildJsonObject {
+            put("name", name)
+            put("mimeType", mimeType)
+            put("url", url)
+        }
+        if (images.isNotEmpty()) putJsonArray("images") {
+            images.forEach { add(reference(it.name, it.mimeType, it.url)) }
+        }
+        if (files.isNotEmpty()) putJsonArray("files") {
+            files.forEach { add(reference(it.name, it.mimeType, it.url)) }
+        }
     }
 
     private suspend fun runRpc(target: TukaTarget, path: String, body: String? = null): String {
@@ -972,7 +964,10 @@ class AgentRepository(
         runRpc(target, "sessions/${snapshot.sessionId}/queue-actions", body.toString())
     }
 
-    suspend fun steer(target: TukaTarget, snapshot: RunSnapshot, message: String) {
+    suspend fun steer(
+        target: TukaTarget, snapshot: RunSnapshot, message: String,
+        images: List<AgentImageInput>, files: List<AgentFileInput>,
+    ) {
         val active = requireNotNull(snapshot.active)
         require(active.canSteer && snapshot.questionId.isNullOrEmpty())
         val body = buildJsonObject {
@@ -981,6 +976,7 @@ class AgentRepository(
             put("operationId", java.util.UUID.randomUUID().toString())
             put("issuedAt", System.currentTimeMillis())
             put("message", message)
+            putAttachments(images, files)
         }
         runRpc(target, "sessions/${snapshot.sessionId}/steer", body.toString())
     }
@@ -1050,7 +1046,7 @@ class AgentRepository(
                         close(ApiException("响应为空"))
                         return@Thread
                     }
-                    readAgentSse(source, json) { packet -> trySend(packet) }
+                    readAgentSse(source, json) { packet -> trySendBlocking(packet).getOrThrow() }
                     close()
                 }
             } catch (error: Exception) {
@@ -1160,7 +1156,14 @@ internal fun readRunStream(source: BufferedSource, json: Json, emit: (RunStreamE
             "session" -> wire.decodeFromString<RunStreamEvent.Session>(data)
             "input_committed" -> wire.decodeFromString<RunStreamEvent.InputCommitted>(data)
             "event" -> RunStreamEvent.Event(wire.decodeFromString(data))
-            "cursor" -> wire.decodeFromString<RunStreamEvent.Cursor>(data)
+            "cursor" -> {
+                // A bare cursor only acknowledges deltas. Explicit null/[] clears the previous cards.
+                val raw = wire.parseToJsonElement(data).jsonObject
+                require("nextCursor" in raw && "revision" in raw)
+                val page = wire.decodeFromJsonElement<RunEventsResponse>(raw)
+                RunStreamEvent.Cursor(page.nextCursor, page.revision,
+                    page.takeIf { "pendingQuestion" in raw || "earlyToolResults" in raw })
+            }
             "done" -> RunStreamEvent.Done(wire.decodeFromString(data))
             "error" -> RunStreamEvent.Error(wire.decodeFromString(data))
             "reset" -> RunStreamEvent.Reset(wire.decodeFromString(data))
@@ -1259,11 +1262,8 @@ internal fun readAgentSse(
                 }
             }
             "error" -> {
-                val nested = runCatching { payload?.get("error")?.jsonObject }.getOrNull()
-                val message = payload?.get("message")?.jsonPrimitive?.contentOrNull
-                    ?: nested?.get("message")?.jsonPrimitive?.contentOrNull
-                    ?: payload?.get("error")?.jsonPrimitive?.contentOrNull
-                    ?: data
+                val nested = payload?.get("error") as? JsonObject
+                val message = extractErrorMessage(payload) ?: if (payload == null) data else "Agent 执行失败"
                 val code = payload?.get("code")?.jsonPrimitive?.contentOrNull
                     ?: payload?.get("errorCode")?.jsonPrimitive?.contentOrNull
                     ?: nested?.get("code")?.jsonPrimitive?.contentOrNull

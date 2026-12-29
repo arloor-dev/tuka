@@ -55,7 +55,9 @@ python3 scripts/test-desktop.py regression --platform macos --local-macmini --su
 
 ## 功能矩阵
 
-`regression --suite` 后可写多个模块，不传时全部执行。场景和成功标记统一维护在 [`suites.py`](../../scripts/desktop_tests/suites.py)。
+`regression --suite` 后可写多个模块，不传时执行默认离线用例。场景和成功标记统一维护在 [`suites.py`](../../scripts/desktop_tests/suites.py)。
+
+显式指定 `--suite session-runs async-client` 时，控制机启动[临时 Rust 服务](../../scripts/desktop_tests/session_runs.py)，通过隔离的端口和授权文件交接给原生客户端。Windows 在测试机分配独立的回环端口，避开系统保留范围，Android 继续使用原端口。两个用例分别检查队列编辑和后台任务卡片的输出、停止与终态。单跑可以只指定其中一个。相关流程见[共享队列](../../docs/session-run-controller.md)和[后台任务](../../docs/async-tasks.md)。
 
 | 模块 | 构建及关键断言 |
 |---|---|
@@ -69,7 +71,7 @@ python3 scripts/test-desktop.py regression --platform macos --local-macmini --su
 | `logs` | S6 离线打开前台命令，向长命令、标准输出和标准错误派发滚动事件，再切换到短命令与单行标准错误。检查三块内容随窗口高度和内容长度调整且无外层滚动、上下边界不带动其他卡片、连续触控板手势无点击切换日志、日志跟随暂停与恢复，以及鼠标滚轮滚动。前台和后台命令共用日志视图。 |
 | `terminal` | 仅候选版。S6 工作台的 `TUKA_BENCH_VERIFY=terminal` 分别覆盖 virtual 和 legacy，校验预览、目标切换拒绝、焦点与控制键、引用、粘入字节和清理。macOS 另断言面板、网格与按钮 AX 节点，Windows 在夹具 PID 下通过 UIA 检查网格焦点和控件。回放还向可见模拟器注入分批彩色输出，记录三层实际渲染计数。Release `terminal_native_stress` 用固定测试子进程运行 30 轮，首轮额外输出 10 万行；统计为程序应答进入网格的轮询耗时，不是输入到屏幕延迟。见[本机终端](native-terminal.md)。 |
 | `gallery` | Debug 合成小图开关、翻页、关闭 30 次，在 0/5/15/30 次及静置后抓取进程内存。不是大图下载或解码压力测试。 |
-| `accessibility` | macOS：S6 Release 工作台自身 AX 树、挂载节点和三类复制回调，不能降为“能开窗”。Windows：仅在夹具 PID 的两个窗口内用 UIA 聚焦“提问”、Invoke，验证 Alpha、Beta 两个选项。两端覆盖不同。 |
+| `accessibility` | macOS 验证 S6 Release 工作台自身 AX 树、挂载节点和三类复制回调。Windows 从夹具 PID 的两个窗口中定位实际前台窗口，用 UIA 聚焦“提问”，确认键盘焦点后执行 Invoke，验证 Alpha、Beta 两个选项。 |
 | `isolation` | 三次在独立临时目录预置同 PID 的 `tuka-replay-<PID>/settings.json`，验证工作台通过、标记未被改写且未创建额外回放目录。 |
 
 Release 功能回放必须**退出码为 0 且命中场景专属成功标记**。AX 因失焦退出 2 属环境无效，最多尝试三次；节点缺失、panic、超时等按失败处理。Driver 的合成选择器不等于平台辅助功能 ID。S10 读取本地事件，不纳入远程框架；S11 只用于表格断言。

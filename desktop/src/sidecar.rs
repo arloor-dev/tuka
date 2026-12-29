@@ -45,7 +45,7 @@ struct ManagedState {
     locked: bool,
 }
 
-/// Supervises the local Go ADK v2 `tukad` sidecar process.
+/// Supervises the local Rust `tukad` sidecar process.
 #[derive(Clone)]
 pub struct SidecarManager {
     inner: Arc<Mutex<ManagedState>>,
@@ -319,7 +319,7 @@ impl SidecarManager {
 }
 
 fn stop_running_child(mut current: RunningChild, grace: Duration) {
-    // Dropping stdin signals EOF to tukad's --watch-stdin goroutine for graceful HTTP/Feishu shutdown.
+    // Dropping stdin signals EOF to tukad's --watch-stdin task for graceful HTTP/Feishu shutdown.
     drop(current._stdin);
     let deadline = Instant::now() + grace;
     loop {
@@ -538,19 +538,24 @@ pub fn resolve_daemon_binary() -> Result<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join(&bin_name));
-        candidates.push(dir.join("../../daemon").join(&bin_name));
-        candidates.push(dir.join("../../../daemon").join(&bin_name));
     }
-    candidates.push(PathBuf::from("./daemon").join(&bin_name));
-    candidates.push(PathBuf::from("../daemon").join(&bin_name));
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../crates/target/debug")
+                .join(&bin_name),
+        );
+    }
 
     for candidate in candidates {
         if candidate.is_file() {
             return Ok(normalize_resolved_path(candidate));
         }
     }
+    let python = if cfg!(windows) { "python" } else { "python3" };
     Err(anyhow!(
-        "could not locate `{bin_name}` binary; build it with `cd daemon && go build -o {bin_name} ./cmd/tukad` or set TUKA_DAEMON_BIN"
+        "could not locate `{bin_name}`. Run `{python} scripts/build-tukad.py build --debug --output desktop/target/debug/{bin_name}` from the repository root or set TUKA_DAEMON_BIN"
     ))
 }
 

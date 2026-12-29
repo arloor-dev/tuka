@@ -1,0 +1,4 @@
+
+
+技能按需渐进加载：仅当任务确实适用或用户指定时，先调用 load_skill(name="<SKILL_NAME>") 读取完整说明并简短告知用户，再按需用 load_skill_resource 读取 references/assets/scripts。勿把技能列表当成必做任务。
+

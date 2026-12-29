@@ -1,10 +1,10 @@
 # 本地开发与多端联调指南
 
-本文档说明如何在本机搭建和联调 `tuka` Monorepo 内的四个核心模块：`daemon`、`desktop`、`android` 与 `android-bff`。
+本文档说明如何在本机搭建和联调 `tuka` Monorepo 内的四个核心模块 `crates`、`desktop`、`android` 与 `android-bff`。
 
 ## 共享队列联调
 
-daemon 默认启用共享队列；测试回退时在启动前设置 `TUKA_SESSION_RUNS_V1=0`，以 `/api/chat/capabilities` 的 `features.sessionRunsV1` 为准。只需要跑离线回归时不必启动日常工作台或修改其数据目录。`python3 scripts/test-desktop.py regression --suite session-runs stream terminal` 走原生测试机；`python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop macos` 使用已经启动的**专用空白模拟器**（替换 serial），会安装、强停和卸载 debug 测试包。测试自动创建独立数据库和临时凭据，勿在个人设备上运行或分享交接文件。详见[协议、混合版本和验收矩阵](session-run-controller.md)。
+共享队列默认启用，以 `/api/chat/capabilities` 的 `features.sessionRunsV1` 为准。只需要跑离线回归时不必启动日常工作台或修改其数据目录。`python3 scripts/test-desktop.py regression --suite session-runs stream terminal` 走原生测试机；`python3 scripts/test-session-runs.py --serial emulator-5576 --process --desktop macos` 使用已经启动的**专用空白模拟器**（替换 serial），会安装、强停和卸载 debug 测试包。测试自动创建独立数据库和临时凭据，勿在个人设备上运行或分享交接文件。详见[协议、混合版本和验收矩阵](session-run-controller.md)。
 
 联调时在一个本机会话复制指定版本路径，到同一目标的新会话按路径读取；确认退出 Plan 不触发模型、旧路径不随修订改变。详见[会话工作产物](work-artifacts.md)。
 
@@ -14,7 +14,8 @@ daemon 默认启用共享队列；测试回退时在启动前设置 `TUKA_SESSIO
 
 | 模块 | 必备工具 | 说明 |
 | --- | --- | --- |
-| `daemon/` | [Go 1.26.12+](../daemon/go.mod) | 本地/无头引擎，[SQLCipher WAL 与 CGO 构建](database-encryption.md)，首次手动编译前先运行 `python3 scripts/build-tukad.py prepare` |
+| [`crates/tuka-harness/`](../crates/tuka-harness/) | Rust stable（2024 edition）与 Cargo | 独立工作区和锁文件，提供执行内核与离线测试 |
+| [`crates/tukad-rs/`](../crates/tukad-rs/) | Rust stable、Python 3.9+ 和本机 C 工具链 | 桌面端和无头服务使用同一 `tukad`，参见[目标工具链](database-encryption.md#原生依赖和构建) |
 | `desktop/` | Rust stable + Cargo | Windows 需 MSVC 工具链；macOS 需 Xcode Command Line Tools |
 | `android-bff/` | Rust stable + Cargo | `.cargo/config.toml` 默认开启 `SQLX_OFFLINE=true`，无 MySQL 也可编译测试 |
 | `android/` | JDK 17 + Android SDK (API 36) + adb | 在 `android/local.properties` 配置 `sdk.dir` |
@@ -22,9 +23,9 @@ daemon 默认启用共享队列；测试回退时在启动前设置 `TUKA_SESSIO
 
 ---
 
-## 2. 桌面端与本地守护进程（`desktop/` + `daemon/`）
+## 2. 桌面端与本地守护进程（`desktop/` + `crates/tukad-rs/`）
 
-一行命令同时编译 `tukad` 并启动原生桌面端：
+开发脚本将 Rust `tukad` 放在 `desktop/target/debug`，然后启动 Desktop。联调时给 `TUKA_DATA_DIR` 和 `TUKA_WORKSPACE_DIR` 指定新的独立目录，避免打开日常数据。并行运行时另设 `TUKA_BROWSER_RELAY_ADDR=127.0.0.1:0`。
 
 ```powershell
 # Windows (PowerShell)
@@ -284,22 +285,19 @@ npm run android:debug:device
 
 ## 5. 全仓测试与校验矩阵
 
-```powershell
-# 1. Go 守护进程
-cd daemon
-# adkcontextcompact 是独立模块，父模块 ./... 不覆盖它
-go -C adkcontextcompact test -gcflags="all=-N -l" ./...
-go test -gcflags="all=-N -l" ./...
-go test -gcflags="all=-N -l" -race ./internal/work ./internal/runtime ./internal/model/adkbridge ./internal/telemetry
-go test -race -gcflags="all=-N -l" ./internal/subagentrun ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
-node --test internal/browseragent/tests/control.test.cjs
+按改动范围选取测试。Desktop 与 Android 的共享队列联调用真实 Rust 服务和本地模型夹具，交接文件只在本次测试内有效。
 
-# 2. Rust 桌面端
-cd ..\desktop
-cargo test --offline
+```powershell
+# 1. 内核、Runtime、工具与服务
+cargo test --locked --manifest-path crates/tuka-harness/Cargo.toml -p tuka-harness
+python scripts/build-tukad.py test -- -p tukad-rs --test http
+node --test crates/tuka-tools/tests/control.test.cjs
+
+# 2. 桌面端
+python scripts/test-desktop.py regression --suite unit
 
 # 3. Rust Android BFF（若本机配置了 HTTP_PROXY，先清空以避免拦截本地 TLS 回环测试）
-cd ..\android-bff
+cd android-bff
 $env:HTTP_PROXY=""; $env:HTTPS_PROXY=""; $env:http_proxy=""; $env:https_proxy=""
 cargo test --locked
 
@@ -310,46 +308,14 @@ cd android
 .\gradlew.bat testProdDebugUnitTest
 ```
 
-### SQLite 会话性能与并发回归
+### 会话数据与恢复
 
-在 `daemon/` 执行。只用测试临时目录的合成文件库，不要把个人聊天库用于压测。macOS 可先 `export TMPDIR=/private/tmp`。
+从仓库根目录运行下列独立用例。使用隔离数据库，勿将正在使用的资料目录作为测试输入。历史性能记录在 Git 版本 `320b9ce`，仅描述当时的宿主。
 
-```bash
-go test -gcflags="all=-N -l" -count=1 ./...
-go test -race -gcflags="all=-N -l" -count=3 ./internal/runtime ./internal/sessioncatalog ./internal/subagentrun ./internal/contextcompact ./internal/api
-go test -gcflags="all=-N -l" -run TestCatalogProductionQueryPlans -v ./internal/sessioncatalog
-go test -gcflags="all=-N -l" -run '^$' -bench 'BenchmarkSession' -benchtime=5x -benchmem -count=5 ./internal/runtime ./internal/api
-out=$(mktemp -d)
-go test -gcflags="all=-N -l" -run '^$' -bench 'BenchmarkSessionMixedDetail/events2000$' -benchtime=35x -o "$out/api.test" -cpuprofile="$out/cpu" -memprofile="$out/mem" ./internal/api
-go tool pprof -top -cum -alloc_space "$out/api.test" "$out/mem"
-go tool pprof -top -cum "$out/api.test" "$out/cpu"
+```sh
+python3 scripts/build-tukad.py test -- -p tuka-store --test desktop
+python3 scripts/build-tukad.py test -- -p tukad-rs --test http local_daemon_parks_and_resumes_after_restart
 ```
-
-`TestReadSnapshotDoesNotBlockWriter` 在读到 sessions 后暂停查询，验证同会话及异会话写入、运行登记与取消、共享状态一致性和读者释放后的 checkpoint。`TestConcurrentSessionSequence` 检查并发可见版本。`TestSessionServiceContract` 对照原生 ADK、单池和双池读取；契约测试用官方追加，避免产品额外注入的毫秒时间戳在 JSON 往返中从 int64 变成 float64 造成类型差异。产品追加另测。`TestRollbackSameTimestampAcrossBatches` 模拟第三批漏删并在重开后检查外键与完整性。
-
-2026-12-13，macOS arm64、Go 1.27.5，本机合成样本，基线 `d4f886c`。下表为上述禁用优化基准的五组中位数，`tail0` 代表全量。目录 5,000 条，空闲查询均实际返回 32 条。B/op 为累计分配，不是 RSS。
-
-| 操作 | 基线 | 优化后 |
-| --- | ---: | ---: |
-| 2,000 条摘要，倒序无命中 | 6.170 ms / 32,849,030 B | 0.038 ms / 16,600 B |
-| 目录前 20 条，非置顶 / 稀疏置顶 | 12.882 / 12.222 ms | 0.549 / 2.904 ms |
-| 空闲候选，宽 / 窄窗口 | 22.172 / 7.308 ms | 0.481 / 0.473 ms |
-| 2,000 条纯文本完整 Get | 42.495 ms | 43.236 ms |
-| 追加小事件，额外 State 0 / 64 KiB | 0.233 / 0.695 ms | 0.246 / 0.769 ms |
-
-另用正常优化构建、2,000 条约 2 KiB 文本，预热后每组 101 次，前后交替三组，取各分位数的中位数。跨会话样本在读池出现占用后发起另一个会话的追加；是否真正并行由上述屏障测试另行验证。不能与禁用优化基准混比。
-
-| 操作 | 基线 p50 / p95 / p99 | 优化后 p50 / p95 / p99 |
-| --- | ---: | ---: |
-| 跨会话追加（ms） | 13.804 / 14.389 / 16.089 | 0.381 / 0.518 / 0.589 |
-| 无竞争追加（µs） | 95.7 / 121.8 / 135.4 | 107.9 / 131.3 / 151.6 |
-| 完整 Get（ms） | 13.533 / 13.891 / 14.568 | 13.725 / 14.195 / 14.341 |
-
-写入代价：合成库清空 WAL 并仅在实验中关闭自动 checkpoint 后，500 次小追加的 WAL 从 13,843,232 增至 15,960,912 字节（约 +15%）。保留空闲索引以换取范围查询收益；生产不修改 checkpoint 或同步策略。跟踪详情时，`stored_events`、`visible_events`、`projected_events` 分别表示存储条数、全部可见条数、响应窗口条数。连接池等待增量是池级竞争，不等于单请求等待时长；读路径无写锁等待。
-
-**仍需评估的瓶颈**：混合 2,000 条详情的累计分配采样中，ADK Get 约 36%（含 GORM Scan 28%、事件转换 8%），投影约 33%，JSON 编码约 21%。混合 10,000 条时 `tail=80` 将响应从约 6.9 MB 降至 64 KB，但耗时仅从 210 降到 190 ms，仍分配约 145 MB。若真实桌面首屏也受此限制，优先评估按可见事件分页。64 KiB 额外 State 使追加分配从约 44 KB 增至 506 KB，是否外置需核实真实 State 分布和备份需求。这些测量不支持直接裁剪模型历史。
-
----
 
 ## 6. 品牌图标更新
 

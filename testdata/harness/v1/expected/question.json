@@ -1,0 +1,126 @@
+[
+  {
+    "case_id": "question",
+    "step": 0,
+    "layer": "L1",
+    "kind": "checkpoint",
+    "logical_id": "TestQuestionRecoverySQLiteCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "asked": 1,
+      "calls": 1,
+      "finished": false,
+      "parallel": false,
+      "pending": true,
+      "resumed": 0,
+      "round": 0,
+      "siblings": 0
+    },
+    "causes": []
+  },
+  {
+    "case_id": "question",
+    "step": 1,
+    "layer": "L1",
+    "kind": "checkpoint",
+    "logical_id": "TestQuestionRecoverySQLiteCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "asked": 1,
+      "calls": 1,
+      "finished": false,
+      "parallel": false,
+      "pending": true,
+      "resumed": 1,
+      "round": 1,
+      "siblings": 0
+    },
+    "causes": [
+      0
+    ]
+  },
+  {
+    "case_id": "question",
+    "step": 2,
+    "layer": "L1",
+    "kind": "checkpoint",
+    "logical_id": "TestQuestionRecoverySQLiteCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "asked": 0,
+      "calls": 1,
+      "finished": true,
+      "parallel": false,
+      "pending": false,
+      "resumed": 1,
+      "round": 2,
+      "siblings": 0
+    },
+    "causes": [
+      1
+    ]
+  },
+  {
+    "case_id": "question",
+    "step": 3,
+    "layer": "L1",
+    "kind": "checkpoint",
+    "logical_id": "TestQuestionRecoverySQLiteCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "asked": 1,
+      "calls": 1,
+      "finished": false,
+      "parallel": true,
+      "pending": true,
+      "resumed": 0,
+      "round": 0,
+      "siblings": 1
+    },
+    "causes": [
+      2
+    ]
+  },
+  {
+    "case_id": "question",
+    "step": 4,
+    "layer": "L1",
+    "kind": "checkpoint",
+    "logical_id": "TestQuestionRecoverySQLiteCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "asked": 1,
+      "calls": 1,
+      "finished": false,
+      "parallel": true,
+      "pending": true,
+      "resumed": 1,
+      "round": 1,
+      "siblings": 0
+    },
+    "causes": [
+      3
+    ]
+  },
+  {
+    "case_id": "question",
+    "step": 5,
+    "layer": "L1",
+    "kind": "checkpoint",
+    "logical_id": "TestQuestionRecoverySQLiteCheckpoint",
+    "attempt": 1,
+    "payload": {
+      "asked": 0,
+      "calls": 1,
+      "finished": true,
+      "parallel": true,
+      "pending": false,
+      "resumed": 1,
+      "round": 2,
+      "siblings": 0
+    },
+    "causes": [
+      4
+    ]
+  }
+]

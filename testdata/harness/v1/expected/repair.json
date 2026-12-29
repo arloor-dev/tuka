@@ -1,0 +1,47 @@
+[
+  {
+    "case_id": "repair",
+    "step": 0,
+    "layer": "L1",
+    "kind": "repair",
+    "logical_id": "TestNormalizeToolHistoryParallelRepair",
+    "attempt": 1,
+    "payload": {
+      "aborted": true,
+      "events": 6,
+      "missing": "c",
+      "same": true
+    },
+    "causes": []
+  },
+  {
+    "case_id": "repair",
+    "step": 1,
+    "layer": "L1",
+    "kind": "orphan",
+    "logical_id": "TestNormalizeToolHistoryLateAndCurrentResults",
+    "attempt": 1,
+    "payload": {
+      "events": 4,
+      "label": false,
+      "native": false
+    },
+    "causes": []
+  },
+  {
+    "case_id": "repair",
+    "step": 2,
+    "layer": "L1",
+    "kind": "orphan",
+    "logical_id": "TestNormalizeToolHistoryLateAndCurrentResults",
+    "attempt": 1,
+    "payload": {
+      "events": 3,
+      "label": true,
+      "native": true
+    },
+    "causes": [
+      1
+    ]
+  }
+]

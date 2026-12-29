@@ -176,6 +176,7 @@ data class TukaCapabilitiesFeatures(
     val computerAgent: Boolean = false,
     val askUser: Boolean = false,
     val steer: Boolean = false,
+    val steerAttachmentsV1: Boolean = false,
     val asyncTasksV1: Boolean = false,
     val subagentTaskEventsV1: Boolean = false,
     val manualCompaction: Boolean = false,
@@ -346,6 +347,7 @@ data class SessionDetailResponse(
 data class RunEventsResponse(
     val resetRequired: Boolean = false,
     val runId: String = "", val bootId: String = "",
+    val eventId: String? = null,
     val events: List<AgentEvent> = emptyList(),
     val nextCursor: Long = 0,
     val running: Boolean = false,

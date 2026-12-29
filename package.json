@@ -5,7 +5,7 @@
     "android:build:prod:debug": "npm --prefix android run android:build:prod:debug",
     "android:build:prod:release": "npm --prefix android run android:build:prod:release",
     "android:debug:device": "npm --prefix android run android:debug:device",
-    "release:apk": "npm --prefix android run release:apk",
+    "release:apk": "node android/scripts/release-native.js",
     "release:macos": "node scripts/release-macos.mjs",
     "release:windows": "node scripts/release-windows.mjs"
   }

@@ -112,9 +112,9 @@ Tuka 统一通过 ADK `skill.Source` 接入内置与本地技能，并采用**�
 
 ### 工作区快照何时更新
 
-[工作区插件](../daemon/internal/workspace/snapshot.go) 在 `BeforeRun` 检查会话绑定的根目录列表和最近一次压缩标记。首次运行、缺少有效快照或任一项变化时，重新扫描指导文件与本地 Skill 元数据；否则复用已有快照。压缩发生后要等下一次运行检查。编辑 Project 不会改变已有任务绑定的目录。
+[工作区插件](../crates/tuka-tools/src/workspace.rs) 在 `BeforeRun` 检查会话绑定的根目录列表和最近一次压缩标记。首次运行、缺少有效快照或任一项变化时，重新扫描指导文件与本地 Skill 元数据；否则复用已有快照。压缩发生后要等下一次运行检查。编辑 Project 不会改变已有任务绑定的目录。
 
-提示词中的技能名称和描述来自快照；`load_skill` 读取正文、`load_skill_resource` 读取资源时仍访问磁盘。两者的区别见 [SkillSource](../daemon/internal/workspace/skills.go)。
+提示词中的技能名称和描述来自快照；`load_skill` 读取正文、`load_skill_resource` 读取资源时仍访问磁盘。两者的区别见 [SkillSource](../crates/tuka-tools/src/skills.rs)。
 
 ### 覆盖优先级
 

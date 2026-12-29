@@ -1,0 +1,22 @@
+{
+  "case_id": "detached",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "receipt",
+    "end turn",
+    "finish child",
+    "next turn"
+  ],
+  "fault_points": [
+    "idle completion"
+  ],
+  "observations": [
+    "receipt",
+    "idle",
+    "next"
+  ],
+  "expected": "expected/detached.json",
+  "invariants": [
+    "no auto-wake and one delivery"
+  ]
+}

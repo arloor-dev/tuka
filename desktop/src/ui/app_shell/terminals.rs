@@ -339,7 +339,7 @@ impl TukaApp {
         {
             self.current_vm.workspace_roots.clone()
         } else {
-            self.workspace_context.roots.clone()
+            self.workspace.context.roots.clone()
         };
         if self.api.remote.is_some() {
             let platform = self.api.caps().platform;

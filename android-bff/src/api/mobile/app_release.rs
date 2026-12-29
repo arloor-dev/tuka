@@ -3,15 +3,21 @@ use axum::Json;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::app::error::AppResult;
+use crate::app::error::{ApiError, AppResult};
 use crate::app::state::AppState;
 use crate::domain::auth::parse_query_pairs;
+use crate::domain::release::UpdateChannel;
 
 pub async fn check_app_release(
     State(state): State<AppState>,
     request: Request,
 ) -> AppResult<Json<serde_json::Value>> {
     let query_pairs = parse_query_pairs(request.uri().query());
+    let channel = match query_pairs.get("channel").map(String::as_str) {
+        None | Some("stable") => UpdateChannel::Stable,
+        Some("alpha") => UpdateChannel::Alpha,
+        _ => return Err(ApiError::bad_request("channel must be stable or alpha")),
+    };
     let current_version = query_pairs
         .get("currentVersion")
         .map(|s| s.as_str())
@@ -31,6 +37,7 @@ pub async fn check_app_release(
     let info_result = state
         .release_provider
         .check_release(
+            channel,
             current_version,
             current_version_code,
             &format!("http://localhost{}", request_url),

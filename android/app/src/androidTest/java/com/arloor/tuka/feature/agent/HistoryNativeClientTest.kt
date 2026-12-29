@@ -22,7 +22,13 @@ import org.junit.Test
 class HistoryNativeClientTest {
     @Test
     fun replayAcrossModelSwitchCompactAndRollback() {
-        val port = InstrumentationRegistry.getArguments().getString("historyPort")?.toIntOrNull()
+        val args = InstrumentationRegistry.getArguments()
+        val port = args.getString("historyPort")?.toIntOrNull()
+        // The native daemon uses the production summarizer, including its continuation header.
+        // The in-process fixture supplies an already formatted checkpoint.
+        val checkpoint = args.getString("historyCheckpointBase64")?.let {
+            android.util.Base64.decode(it, android.util.Base64.DEFAULT).decodeToString()
+        } ?: "fixture stored checkpoint"
         assumeTrue("requires TestHarnessNativeHistoryFixture", port != null && port in 1..65535)
         val ctx = object : ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
             override fun getApplicationContext(): Context = this
@@ -61,7 +67,7 @@ class HistoryNativeClientTest {
                         while (true) {
                             val state = repo.getSession(id, target)
                             if (!state.running && state.events.flatMap { it.parts }.any {
-                                    it.type == "compaction" && it.status == "completed" && it.text == "fixture stored checkpoint"
+                                    it.type == "compaction" && it.status == "completed" && it.text == checkpoint
                                 }) break
                             delay(50)
                         }

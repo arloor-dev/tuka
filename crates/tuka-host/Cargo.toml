@@ -1,0 +1,16 @@
+[package]
+name = "tuka-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+reqwest = { version = "0.13", features = ["socks"] }
+ipnet = "2"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"

@@ -108,6 +108,8 @@ pub(crate) async fn image_bytes(source: &str, max_edge: Option<u32>) -> Result<P
             ApiClient {
                 remote: Some(route.remote.upgrade().context("实例已关闭")?),
                 endpoint: route.endpoint.upgrade().context("实例已关闭")?,
+                maintenance: Default::default(),
+                endpoint_epoch: Default::default(),
                 local_async: Default::default(),
             },
             route.rt.clone(),
@@ -168,7 +170,7 @@ impl ApiClient {
         path: &str,
         admin: bool,
         probe: bool,
-    ) -> Result<RequestBuilder> {
+    ) -> Result<ApiRequest> {
         anyhow::ensure!(
             path.starts_with("/api/chat/")
                 && !path
@@ -179,6 +181,11 @@ impl ApiClient {
                     .any(|s| matches!(s, "." | "..")),
             "无效的实例 API 路径"
         );
+        let lease = if self.remote.is_none() {
+            Some(self.maintenance.clone().read_owned().await)
+        } else {
+            None
+        };
         let generation = self.generation();
         let ep = self.endpoint();
         let url = format!("{}{path}", ep.base_url);
@@ -200,11 +207,12 @@ impl ApiClient {
             if !ep.token.is_empty() {
                 req = req.bearer_auth(ep.token)
             }
-            return Ok(if ep.managed {
+            let inner = if ep.managed {
                 req
             } else {
                 req.header("X-Tuka-User-ID", "local")
-            });
+            };
+            return Ok(ApiRequest { inner, lease });
         };
         anyhow::ensure!(!remote.closed.load(SeqCst), "实例已关闭");
         // Global SSE may be reconnecting while the HTTP transport still works.
@@ -256,9 +264,9 @@ impl ApiClient {
         } else {
             req = req.bearer_auth(ep.token)
         }
-        Ok(req)
+        Ok(ApiRequest { inner: req, lease })
     }
-    pub(super) async fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+    pub(super) async fn request(&self, method: Method, path: &str) -> Result<ApiRequest> {
         let route = path.split('?').next().unwrap_or_default();
         let permission = match path
             .strip_prefix("/api/chat/")

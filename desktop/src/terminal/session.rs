@@ -3,7 +3,7 @@ use super::{
     Error, Group, LaunchTarget, Size,
     appearance::Appearance,
     emulator::Emulator,
-    pty::{Pipes, Process},
+    pty::{self, Pipes},
 };
 use async_channel::{Receiver, Sender, bounded};
 use std::{
@@ -549,7 +549,7 @@ impl Session {
             mut process,
             mut reader,
             mut writer,
-        } = Process::spawn(dir, &exe, args, s)?;
+        } = pty::spawn(dir, &exe, args, s)?;
         *self.grid.lock().unwrap() = Some(em);
         {
             let mut st = self.state.lock().unwrap();
@@ -640,7 +640,7 @@ impl Session {
             };
             if size != last {
                 last = size;
-                if process.resize(size).is_ok() {
+                if process.resize(size.into()).is_ok() {
                     self.grid.lock().unwrap().as_mut().unwrap().resize(size);
                     self.dirty()
                 } else {

@@ -2,7 +2,7 @@
 
 ## 1. 压缩策略与配置
 
-主对话、子代理、闲时和手动压缩统一使用同上下文全量压缩（Cache-Safe Fork）。模型读取原生多轮历史并生成交接检查点。压缩覆盖全部符合条件的历史，不额外保留末尾事件。前台仍保护当前轮首条用户消息 `liveHead`。ADK 负责选窗、并发校验、持久化和回放，原始会话记录不会被删除。
+主对话、子代理、闲时和手动压缩统一使用同上下文全量压缩（Cache-Safe Fork）。模型读取原生多轮历史并生成交接检查点。压缩覆盖全部符合条件的历史，不额外保留末尾事件。前台仍保护当前轮首条用户消息 `liveHead`。[Rust 内核](../crates/tuka-harness/src/context/compact.rs)管理前台触发状态和窗口身份复核，[Rust Runtime](../crates/tuka-runtime/src/agent.rs)执行摘要和持久化，原始会话记录保留。
 
 前台默认在估算输入达到预算的 95% 时触发，`context.triggerRatio` 可调整阈值。桌面端「设置 → 模型与密钥」仍可独立配置闲时自动压缩。通过设置 API 保存的阈值和模型预算从下一轮生效，不中断当前任务。
 
@@ -10,10 +10,10 @@
 
 ### 运行中写入与并发保护
 
-ADK 会比较选窗前的内存事件和摘要生成后的持久化历史。若覆盖范围内出现未知事件或重叠的压缩记录，摘要会被丢弃，以免后续请求漏掉新消息。即使事件没有正文、时间戳与已有事件相同，不同的 invocation 也会触发这项检查。
+宿主在摘要前后检查持久化历史，将事件 ID、invocation、微秒时间、分支与隔离域交给 Rust 核对。仅在时间戳完全相同时允许同组身份的读取次序不同，实际历史顺序保持不变。最终写入在会话写锁下复核窗口。若覆盖范围内出现未知事件或重叠的压缩记录，摘要会被丢弃，以免后续请求漏掉新消息。即使事件没有正文、时间戳与已有事件相同，不同的 invocation 也会触发这项检查。
 
 - SQLite 中的自动标题和手动重命名只更新 `sessions.state.title`，不推进 `update_time` 或会话活跃时间。自动标题仅在当前标题仍等于初始值时写入。子代理关联保存在子会话中。工作区和记忆快照仍通过当前运行的 Session 追加。
-- 主代理和子代理的前台压缩一旦失败或摘要被丢弃，同一次 ADK invocation 的同一代理、分支和隔离域不再自动压缩。下一次 invocation 或手动压缩仍可尝试。没有可压缩窗口不视为失败；压缩成功后输入降回阈值以下，后续仍可再次触发。摘要请求内部的网络重试和限流退避不变。
+- 主代理和子代理的前台压缩一旦失败或摘要被丢弃，同一次 invocation 的同一代理、分支和隔离域不再自动压缩。下一次 invocation 或手动压缩仍可尝试。没有可压缩窗口不视为失败；压缩成功后输入降回阈值以下，后续仍可再次触发。摘要请求内部的网络重试和限流退避不变。
 - `context compaction summary generated` 仅表示模型生成了摘要。主代理日志 `context compaction not applied` 中的 `outcome=discarded` 表示摘要被丢弃，`outcome=failed` 表示压缩失败，可按 `session_id` 和 `invocation_id` 排查。
 
 ## 2. Cache-Safe Fork 的数据流
@@ -57,14 +57,14 @@ flowchart TD
 | 入口 | 触发路径 | 尾留策略 | 前缀策略 | `HostedTools` | `ToolChoice` |
 | --- | --- | --- | --- | --- | --- |
 | **主对话前台压缩** | `adkbridge.Bridge.GenerateContent` → `compactionbridge.CompactWithHooks` → `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 继承静态前缀与缓存键，按选窗决定复用完整历史或按事件 ID 恢复内容 | 继承 `mainLLM.HostedTools`（原样声明） | `none` |
-| **子代理压缩（进程内）** | ADK Runner → `compactionbridge` → `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，复用子代理请求前缀与缓存身份 | 继承子代理自身配置（当前为空） | `none` |
+| **子代理压缩（进程内）** | Tuka Runner → `compactionbridge` → `Summarizer` | 固定 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，复用子代理请求前缀与缓存身份 | 继承子代理自身配置（当前为空） | `none` |
 | **闲时和手动压缩** | `IdleWorker` 或 `ManualCompactor` → `compactionbridge.CompactIdle` → `Summarizer` | 固定 `0`（全量重写） | 按事件 ID 恢复选中窗口的原生多轮内容及工具签名，再追加 `RoleUser` 压缩指令 | 空 | `none` |
 
 ---
 
 ## 4. 模型协议层与 `ToolChoice` / `HostedTools` 约定
 
-### 4.1 统一协议模型（`daemon/internal/model/provider.go`）
+### 4.1 统一协议模型（`crates/tuka-provider/src/`）
 
 新增最小化工具选择枚举，零侵入扩展 `tukamodel.Request`：
 
@@ -100,7 +100,7 @@ const (
    - 同一会话的多次压缩天然会指向不同长度的历史切片，且前台/闲时压缩前缀不同；`compactionLLM`（`Role == "summary"`）应跳过 `cacheGuard` 的 `history_prefix_mutated` / `tools_changed` 误报告警，但保留完整的 `Usage`（含 `CacheReadTokens`）与 OTel 可观测指标，便于真实观测压缩缓存命中率。
 3. **压缩后的缓存检查**：`cacheGuard` 随每个缓存键的成功请求指纹保存最近的压缩事件 ID。前台压缩成功，或手动、空闲压缩写入新事件后，首个成功请求建立新基线，不跨压缩比较前缀和零命中。后续请求恢复正常检查。压缩事件 ID 仅用于本地诊断，不改变 `PromptCacheKey`。
 4. **响应抽取与防多轮**：
-   - 压缩固定为**单次 `GenerateContent` 调用**，不进入 ADK Runner / Tool Loop；
+   - 压缩固定为**单次 `GenerateContent` 调用**，不进入 Tuka Runner 的工具循环；
    - 即使上游代理忽略 `tool_choice: "none"` 而意外返回纯 `FunctionCall`，`Summarizer` 也不会执行工具，而是返回明确错误并安全终止本次压缩；
    - `proseParts(response.Content)` 仅提取非 `Thought` 的纯文本正文（自动忽略思考链与 Hosted Tool 状态/引文杂项），保证写入 `EventCompaction` 的摘要干净可靠。
 
@@ -176,47 +176,16 @@ const (
 
 | 位置 | 职责 |
 | --- | --- |
-| `daemon/internal/localsettings/store.go`、`daemon/cmd/tukad/config.go` | 解析触发比例及闲时压缩参数 |
-| `daemon/internal/harness/` | 配置主模型和子代理的压缩阈值、摘要模型及模板 |
-| `daemon/internal/contextcompact/` | `summarizer.go` 定义模板和默认值，`cache_safe_fork.go` 构造请求并处理结果 |
-| `daemon/adkcontextcompact/`、`daemon/internal/model/adkbridge/` | 恢复窗口内容、附加前缀和前台缓存身份 |
-| `daemon/internal/subagentrun/` | 处理自动化子代理压缩回调与摘要用量统计 |
+| `crates/tukad-rs/src/settings/`、`crates/tukad-rs/src/idle.rs` | 加载配置、安排闲时压缩 |
+| `crates/tuka-agent/assets/summary*.txt` | 主代理与子代理的压缩模板 |
+| `crates/tuka-harness/src/context/` | 预算、选窗和缓存身份校验 |
+| `crates/tuka-runtime/src/` | 调用摘要模型与回放 |
+| `crates/tuka-store/src/` | 保存窗口和会话事件 |
 
 ## 8. 风险与验证策略
 
 1. **Gemini 连续 `RoleUser` 合法性**：验证压缩请求末尾追加独立 `RoleUser` 压缩指令，以及压缩后的检查点与续写消息均由 `gemini.go` 正确编码且无 400。
 2. **OpenAI OAuth（SIWC / GPT-6.2）缓存命中验证**：确认压缩请求与主请求拥有完全一致的 `PromptCacheKey`、`session_id` 请求头、`developer` 系统消息序列、`tools`（含 `HostedTools`）和完整 `input` 前缀。
-3. **零破坏回归**：全量运行 `cd daemon && go test -gcflags="all=-N -l" ./...` 确认全仓通过。
+3. **针对性验证**可从仓库根运行 `python3 scripts/build-tukad.py test -- -p tuka-runtime --test lifecycle`，内核选窗用 `cargo test --locked --manifest-path crates/tuka-harness/Cargo.toml --test compaction`。
 
----
-
-## 9. 真实会话多模型压缩评估工具（`cmd/compact-eval`）
-
-仓库内置离线评估命令行工具 `daemon/cmd/compact-eval`，用于基于本地真实历史会话横向对比不同模型或不同提示词的压缩效果。工具通过 SQLite `VACUUM INTO` 自动创建临时只读快照并复制临时 `openai-oauth.json`，**不会修改线上数据库或凭据**。
-
-评估统一使用 Cache-Safe Fork，Markdown 和 JSON 报告保留 `cache_safe_fork` 标识。`--slice-mode` 控制历史切片，`--subagent` 选择子代理模板，`--prompt-file` 指定追加在历史末尾的自定义压缩指令。
-
-评估会调用选定模型，可能产生费用。工具从会话事件重建多轮内容，无法重现实时请求的完整缓存状态。在 `daemon/` 目录运行以下示例。
-
-```bash
-# 1. 列出最近的会话（含事件数与压缩次数）
-go run ./cmd/compact-eval --list
-
-# 2. 查看某个会话的所有历史压缩点
-go run ./cmd/compact-eval --list --session <session-id>
-
-# 3. 复现第 1 次压缩前的完整输入切片，并发跑所有已配置模型并输出 Markdown + JSON 报告
-go run ./cmd/compact-eval \
-  --session <session-id> \
-  --compaction-index 1 \
-  --out /tmp/compaction-report.md \
-  --json /tmp/compaction-report.json
-
-# 4. 指定模型子集、自定义提示词文件（A/B 对比）或模拟轮中压缩（--max-events）
-go run ./cmd/compact-eval \
-  --session <session-id> \
-  --compaction-index 2 \
-  --slice-mode effective \
-  --models openai,gemini,grok \
-  --prompt-file /tmp/custom-prompt.txt
-```
+旧的 `compact-eval` 仅用于历史评估，保留在 Git 版本 `320b9ce`。验证时只使用合成数据或经过授权的离线副本。

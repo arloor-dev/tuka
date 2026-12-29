@@ -178,6 +178,7 @@ data class AppReleaseCheckResult(
     val currentVersion: String,
     val currentVersionCode: Long? = null,
     val latestVersion: String,
+    val latestChannel: String? = null,
     val latestVersionCode: Long? = null,
     val latestTagName: String,
     val releaseName: String,

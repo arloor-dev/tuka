@@ -1,0 +1,17 @@
+{
+  "case_id": "abort",
+  "initial_state": "isolated",
+  "scripted_inputs": [
+    "retryable"
+  ],
+  "fault_points": [
+    "cancel in backoff"
+  ],
+  "observations": [
+    "cancel"
+  ],
+  "expected": "expected/abort.json",
+  "invariants": [
+    "no next call"
+  ]
+}

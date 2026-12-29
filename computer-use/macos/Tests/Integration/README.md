@@ -15,7 +15,8 @@ computer-use/macos/Tests/Integration/run_all.sh --legacy-gui --configuration rel
 ```
 
 The runner always builds **both** configurations from the current tree, runs all
-Swift tests and both Go packages (with `-gcflags="all=-N -l"`), then runs the two
+Swift tests, builds Rust `tukad` and verifies its `computer-use status` client
+against a disposable profile, then runs the two
 existing integration tests and the new matrix. It continues after failures and
 returns nonzero for RED assertions. It records source/binary SHA-256 identities,
 per-suite logs, durations, and machine-readable assertions. It never installs the
@@ -53,8 +54,7 @@ current production sources; it does not claim compositor pixel verification.
 
 The suite deliberately does not synthesize physical modifier keys or activate
 user applications. The Swift source-state test and source audit detect nonprivate
-CGEvent sources. The Go prompt test requires an explicit restore-before-activate
-prohibition for invisible windows. S3.3 activation latency and the plan's S4.1
+CGEvent sources. S3.3 activation latency and the plan's S4.1
 foreground/background comparison are not exercised because they would deliberately
 switch foreground focus. S4.3 performs a read-only `windows --app` preflight
 (default `MITM Desktop`, override with `--real-app`); it never sends input to a real
