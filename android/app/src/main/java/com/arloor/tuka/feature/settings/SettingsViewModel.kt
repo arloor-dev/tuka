@@ -20,6 +20,8 @@ import com.arloor.tuka.core.data.AuthManager
 import com.arloor.tuka.core.data.HomeTab
 import com.arloor.tuka.core.model.AppReleaseCheckResult
 import com.arloor.tuka.core.update.AppUpdateChecker
+import com.arloor.tuka.feature.PageRead
+import com.arloor.tuka.feature.ReadIntent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,10 +82,10 @@ class SettingsViewModel(
     private var lastTargetSignature: String = ""
     private var targetRefreshStartedAtMs: Long = 0L
     private var targetHealthJob: Job? = null
-    private var modelLoadJob: Job? = null
-    private var modelCatalogJob: Job? = null
-    private var feishuLoadJob: Job? = null
-    private var probeAllTargetsJob: Job? = null
+    private val defaultRead = PageRead<TukaTarget>()
+    private val catalogRead = PageRead<Pair<TukaTarget, String>>()
+    private val bindRead = PageRead<TukaTarget>()
+    private val targetProbes = PageRead<List<TukaTarget>>()
 
     init {
         viewModelScope.launch {
@@ -150,12 +152,10 @@ class SettingsViewModel(
         expectedSig: String,
     ) {
         targetHealthJob?.cancel()
-        modelLoadJob?.cancel()
-        modelCatalogJob?.cancel()
-        modelCatalogJob = null
-        feishuLoadJob?.cancel()
-        probeAllTargetsJob?.cancel()
-        probeAllTargetsJob = null
+        defaultRead.cancel()
+        catalogRead.cancel()
+        bindRead.cancel()
+        targetProbes.cancel()
         targetRefreshStartedAtMs = System.currentTimeMillis()
         val accessible = target.isConfigured
         _uiState.update {
@@ -238,15 +238,13 @@ class SettingsViewModel(
     fun probeAllTargets() {
         val targets = targetStore.state.value.targets
         if (targets.isEmpty()) return
-        probeAllTargetsJob?.cancel()
-        probeAllTargetsJob = viewModelScope.launch {
+        targetProbes.launch(viewModelScope, targets) {
             agentRepository.probeAllTargets(targets)
         }
     }
 
     fun cancelProbeAllTargets() {
-        probeAllTargetsJob?.cancel()
-        probeAllTargetsJob = null
+        targetProbes.cancel()
     }
 
     private fun canAccessCurrentTarget(
@@ -294,11 +292,11 @@ class SettingsViewModel(
     }
 
     fun loadDefaultModel(force: Boolean = false) {
-        if ((!force && _uiState.value.modelLoading) || !canAccessCurrentTarget()) return
+        if (!canAccessCurrentTarget()) return
         val expectedSig = lastTargetSignature
         val target = targetStore.currentTarget()
-        modelLoadJob?.cancel()
-        modelLoadJob = viewModelScope.launch {
+        val intent = if (force) ReadIntent.RELOAD else ReadIntent.READ
+        defaultRead.launch(viewModelScope, target, intent) {
             _uiState.update { it.copy(modelLoading = true, modelError = null) }
             val result = try {
                 Result.success(agentRepository.getSettings(target = target))
@@ -341,6 +339,8 @@ class SettingsViewModel(
             _uiState.update { it.copy(modelSaving = true, modelError = null) }
             runCatching { agentRepository.updateDefaultModel(model) }
                 .onSuccess { settings ->
+                    if (state.activeTarget != _uiState.value.activeTarget) return@onSuccess
+                    defaultRead.cancel()
                     val choice = settings.chatModelFor(settings.defaultModel)
                     _uiState.update {
                         it.copy(
@@ -352,9 +352,11 @@ class SettingsViewModel(
                             selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
                             modelCatalog = null,
                             catalogError = null,
+                            modelLoading = false,
                             modelSaving = false,
                         )
                     }
+                    catalogRead.cancel()
                     loadModelCatalog(settings.defaultModel)
                 }
                 .onFailure { error ->
@@ -371,8 +373,7 @@ class SettingsViewModel(
     ) {
         if (provider.isBlank()) return
         val expectedSig = lastTargetSignature
-        modelCatalogJob?.cancel()
-        modelCatalogJob = viewModelScope.launch {
+        catalogRead.launch(viewModelScope, target to provider) {
             _uiState.update { it.copy(catalogLoading = true, catalogError = null) }
             runCatching { agentRepository.getModelCatalog(provider, target) }
                 .onSuccess { catalog ->
@@ -452,13 +453,14 @@ class SettingsViewModel(
     }
 
     fun loadFeishuBind(force: Boolean = false) {
-        if ((!force && _uiState.value.feishuLoading) || !canAccessCurrentTarget()) return
+        if (!canAccessCurrentTarget()) return
         val expectedSig = lastTargetSignature
-        feishuLoadJob?.cancel()
-        feishuLoadJob = viewModelScope.launch {
+        val target = targetStore.currentTarget()
+        val intent = if (force) ReadIntent.RELOAD else ReadIntent.READ
+        bindRead.launch(viewModelScope, target, intent) {
             _uiState.update { it.copy(feishuLoading = true, feishuError = null) }
             val result = try {
-                Result.success(agentRepository.getFeishuBind())
+                Result.success(agentRepository.getFeishuBind(target))
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (err: Throwable) {
@@ -486,12 +488,16 @@ class SettingsViewModel(
 
     fun unbindFeishu() {
         if (_uiState.value.feishuUnbinding) return
+        val target = _uiState.value.activeTarget
         viewModelScope.launch {
             _uiState.update { it.copy(feishuUnbinding = true, feishuError = null) }
             runCatching { agentRepository.unbindFeishu() }
                 .onSuccess {
+                    if (target != _uiState.value.activeTarget) return@onSuccess
+                    bindRead.cancel()
                     _uiState.update {
                         it.copy(
+                            feishuLoading = false,
                             feishuUnbinding = false,
                             feishuBound = false,
                             feishuOpenId = null,

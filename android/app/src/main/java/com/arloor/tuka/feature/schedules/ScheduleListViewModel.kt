@@ -5,12 +5,12 @@ import androidx.lifecycle.viewModelScope
 import com.arloor.tuka.core.agent.AgentRepository
 import com.arloor.tuka.core.agent.AgentSchedule
 import com.arloor.tuka.core.agent.AgentScheduleDraft
+import com.arloor.tuka.core.agent.TukaTarget
 import com.arloor.tuka.core.agent.TukaTargetStore
+import com.arloor.tuka.feature.PageRead
+import com.arloor.tuka.feature.ReadIntent
 import com.arloor.tuka.core.util.nextMinuteTimeOfDay
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,7 +54,8 @@ class ScheduleListViewModel(
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ScheduleListUiState())
     val uiState: StateFlow<ScheduleListUiState> = _uiState.asStateFlow()
-    private var loadJob: Job? = null
+    private val bindRead = PageRead<TukaTarget>()
+    private val listRead = PageRead<TukaTarget>()
     private var loadedTargetKey: String? = null
 
     init {
@@ -63,10 +64,11 @@ class ScheduleListViewModel(
                 val active = state.activeTarget
                 val key = "${active.id}|${active.baseUrl}|${active.token}"
                 if (loadedTargetKey != null && loadedTargetKey != key) {
-                    loadJob?.cancel()
+                    listRead.cancel()
+                    bindRead.cancel()
                     loadedTargetKey = key
                     _uiState.value = ScheduleListUiState()
-                    load(force = true)
+                    reload()
                 } else if (loadedTargetKey == null) {
                     loadedTargetKey = key
                 }
@@ -74,47 +76,37 @@ class ScheduleListViewModel(
         }
     }
 
+    // A repeated user refresh may join the current read. Writes and target changes
+    // call reload() directly and must never join a pre-change snapshot.
     fun load(force: Boolean = false) {
-        val state = _uiState.value
-        if ((!force && state.loading) || (state.loaded && !force)) return
+        if (!force && _uiState.value.loaded) return
+        reload(ReadIntent.READ)
+    }
+
+    private fun reload(intent: ReadIntent = ReadIntent.RELOAD) {
         val target = targetStore.currentTarget()
         val expectedKey = "${target.id}|${target.baseUrl}|${target.token}"
         if (!target.isConfigured) {
             _uiState.update { it.copy(loading = false, feishuLoading = false, error = "尚未配置有效的 Tuka 连接目标") }
             return
         }
-        loadJob?.cancel()
-        loadJob = viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, feishuLoading = true, error = null) }
-            val (bind, list) = coroutineScope {
-                val bindDeferred = async {
-                    try {
-                        Result.success(agentRepository.getFeishuBind())
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (err: Throwable) {
-                        Result.failure(err)
-                    }
-                }
-                val listDeferred = async {
-                    try {
-                        Result.success(agentRepository.listSchedules())
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (err: Throwable) {
-                        Result.failure(err)
-                    }
-                }
-                bindDeferred.await() to listDeferred.await()
-            }
-            if (loadedTargetKey != expectedKey) return@launch
+        // The binding may finish before or after the schedule list. Saving a
+        // schedule invalidates its list, not a pending binding lookup.
+        bindRead.launch(viewModelScope, target) {
+            _uiState.update { it.copy(feishuLoading = true) }
+            val bind = runCatching { agentRepository.getFeishuBind(target) }
+            if (!isActive || loadedTargetKey != expectedKey) return@launch
+            _uiState.update { it.copy(feishuLoading = false, feishuBound = bind.getOrNull()?.bound ?: it.feishuBound) }
+        }
+        listRead.launch(viewModelScope, target, intent) {
+            _uiState.update { it.copy(loading = true, error = null) }
+            val list = runCatching { agentRepository.listSchedules(target) }
+            if (!isActive || loadedTargetKey != expectedKey) return@launch
             _uiState.update { current ->
                 current.copy(
                     loading = false,
-                    feishuLoading = false,
                     loaded = list.isSuccess,
                     schedules = list.getOrNull()?.schedules ?: current.schedules,
-                    feishuBound = bind.getOrNull()?.bound == true,
                     error = list.exceptionOrNull()?.message,
                 )
             }
@@ -219,7 +211,7 @@ class ScheduleListViewModel(
             result
                 .onSuccess {
                     _uiState.update { it.copy(submitting = false, formOpen = false, editingId = null) }
-                    load(force = true)
+                    reload()
                 }
                 .onFailure { error ->
                     _uiState.update {
@@ -247,7 +239,7 @@ class ScheduleListViewModel(
                     ),
                 )
             }.onSuccess {
-                load(force = true)
+                reload()
             }.onFailure { error ->
                 _uiState.update { it.copy(error = error.message ?: "更新失败") }
             }
@@ -318,7 +310,7 @@ class ScheduleListViewModel(
             runCatching { agentRepository.deleteSchedule(target.id) }
                 .onSuccess {
                     _uiState.update { it.copy(deleting = false, deleteTarget = null) }
-                    load(force = true)
+                    reload()
                 }
                 .onFailure { error ->
                     _uiState.update {

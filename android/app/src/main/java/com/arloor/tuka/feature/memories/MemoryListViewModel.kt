@@ -10,7 +10,10 @@ import com.arloor.tuka.core.agent.agentMemoryErrorMessage
 import com.arloor.tuka.core.agent.agentMemoryPathForName
 import com.arloor.tuka.core.agent.buildAgentMemoryContent
 import com.arloor.tuka.core.agent.validateAgentMemoryDraft
+import com.arloor.tuka.core.agent.TukaTarget
 import com.arloor.tuka.core.agent.TukaTargetStore
+import com.arloor.tuka.feature.PageRead
+import com.arloor.tuka.feature.ReadIntent
 import com.arloor.tuka.core.network.ApiException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -80,7 +83,7 @@ class MemoryListViewModel(
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(MemoryListUiState())
     val uiState: StateFlow<MemoryListUiState> = _uiState.asStateFlow()
-    private var loadJob: Job? = null
+    private val listRead = PageRead<TukaTarget>()
     private var viewJob: Job? = null
     private var memoryReadToken: Any? = null
     private var loadedTargetKey: String? = null
@@ -91,13 +94,13 @@ class MemoryListViewModel(
                 val active = state.activeTarget
                 val key = "${active.id}|${active.baseUrl}|${active.token}"
                 if (loadedTargetKey != null && loadedTargetKey != key) {
-                    loadJob?.cancel()
+                    listRead.cancel()
                     viewJob?.cancel()
                     loadedTargetKey = key
                     _uiState.update {
                         MemoryListUiState(category = it.category)
                     }
-                    load(force = true)
+                    reload()
                 } else if (loadedTargetKey == null) {
                     loadedTargetKey = key
                 }
@@ -105,20 +108,24 @@ class MemoryListViewModel(
         }
     }
 
+    // A repeated user refresh may join the current read. Writes and target changes
+    // call reload() directly and must never join a pre-change snapshot.
     fun load(force: Boolean = false) {
-        val state = _uiState.value
-        if ((!force && state.loading) || (state.loaded && !force)) return
+        if (!force && _uiState.value.loaded) return
+        reload(ReadIntent.READ)
+    }
+
+    private fun reload(intent: ReadIntent = ReadIntent.RELOAD) {
         val target = targetStore.currentTarget()
         val expectedKey = "${target.id}|${target.baseUrl}|${target.token}"
         if (!target.isConfigured) {
             _uiState.update { it.copy(loading = false, error = "尚未配置有效的 Tuka 连接目标") }
             return
         }
-        loadJob?.cancel()
-        loadJob = viewModelScope.launch {
+        listRead.launch(viewModelScope, target, intent) {
             _uiState.update { it.copy(loading = true, error = null) }
             val result = try {
-                Result.success(agentRepository.listMemories())
+                Result.success(agentRepository.listMemories(target))
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (err: Throwable) {
@@ -154,6 +161,7 @@ class MemoryListViewModel(
     }
 
     fun openView(note: AgentMemoryNote) {
+        if (viewJob?.isActive == true && _uiState.value.viewing?.note == note) return
         // An edit owns its read; only a previous detail read can be replaced.
         if (_uiState.value.loadingPath != null && viewJob?.isActive != true) return
         viewJob?.cancel()
@@ -278,12 +286,12 @@ class MemoryListViewModel(
                         notice = if (state.editingPath == null) "记忆已添加" else "记忆已更新",
                     )
                 }
-                load(force = true)
+                reload()
             }.onFailure { error ->
                 _uiState.update {
                     it.copy(submitting = false, formError = memoryError(error, "保存失败"))
                 }
-                if ((error as? ApiException)?.statusCode == 409) load(force = true)
+                if ((error as? ApiException)?.statusCode == 409) reload()
             }
         }
     }
@@ -317,7 +325,7 @@ class MemoryListViewModel(
                     )
                 }
             }
-            load(force = true)
+            reload()
         }
     }
 
@@ -352,7 +360,7 @@ class MemoryListViewModel(
         }
         result.exceptionOrNull()?.let { error ->
             if (error is CancellationException) throw error
-            load(force = true)
+            reload()
         }
         return result
     }

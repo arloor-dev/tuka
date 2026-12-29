@@ -81,7 +81,7 @@ impl TukaApp {
         self.search
             .state
             .update(cx, |s, cx| s.set_query("", window, cx));
-        self.task_lists.remove(&TaskListScope::Search);
+        self.remove_task_list(&TaskListScope::Search);
         self.search
             .restore
             .take()
@@ -299,7 +299,7 @@ impl TukaApp {
                     if !this.search_visible || this.search.state.read(cx).query(cx).as_str() != q {
                         return;
                     }
-                    this.task_lists.remove(&TaskListScope::Search);
+                    this.remove_task_list(&TaskListScope::Search);
                     this.search.rows.clear();
                     this.search.revision += 1;
                     this.search.failed = false;

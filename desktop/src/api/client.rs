@@ -1,5 +1,6 @@
 pub(crate) mod session_runs;
 mod mcp;
+mod catalog;
 mod callback;
 pub mod connection;
 use crate::api::types::*;
@@ -139,6 +140,7 @@ pub struct ApiClient {
     endpoint: Arc<RwLock<DaemonEndpoint>>,
     // Serialize planned sidecar replacements with local HTTP dispatch.
     maintenance: Arc<tokio::sync::RwLock<()>>,
+    endpoint_epoch: Arc<std::sync::atomic::AtomicU64>,
     local_async: Arc<RwLock<Option<(String, String, crate::targets::Capabilities)>>>,
 }
 
@@ -148,6 +150,7 @@ impl ApiClient {
             remote: None,
             endpoint: Arc::new(RwLock::new(endpoint)),
             maintenance: Default::default(),
+            endpoint_epoch: Default::default(),
             local_async: Arc::new(RwLock::new(None)),
         }
     }
@@ -165,6 +168,9 @@ impl ApiClient {
             let mut current = self.endpoint.write().unwrap();
             let changed = current.base_url != endpoint.base_url || current.token != endpoint.token;
             *current = endpoint;
+            if changed {
+                self.endpoint_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             changed
         };
         if changed {
@@ -178,6 +184,11 @@ impl ApiClient {
 
     pub fn is_managed_local(&self) -> bool {
         self.remote.is_none() && self.endpoint.read().unwrap().managed
+    }
+
+    // Local sidecar replacement and credential rotation need not reconnect the remote.
+    pub(crate) fn read_generation(&self) -> (u64, u64) {
+        (self.generation(), self.endpoint_epoch.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     pub fn endpoint(&self) -> DaemonEndpoint {
@@ -530,38 +541,7 @@ impl ApiClient {
         struct Wrap {
             projects: Vec<Project>,
         }
-        // A single failed bootstrap GET otherwise leaves only the synthetic default workspace.
-        let generation = self.generation();
-        let mut retry = self.remote.is_some();
-        loop {
-            let response = self
-                .request(Method::GET, "/api/chat/projects")
-                .await?
-                .timeout(SESSION_RPC_TIMEOUT)
-                .send()
-                .await;
-            let server_error = response
-                .as_ref()
-                .is_ok_and(|r| r.status().is_server_error());
-            let result = match response {
-                Ok(resp) => Self::check_json::<Wrap>(resp, None).await,
-                Err(err) => Err(err.into()),
-            };
-            let err = match result {
-                Ok(body) => return Ok(body.projects),
-                Err(err) => err,
-            };
-            if !retry
-                || !(server_error || err.is::<reqwest::Error>())
-                || !self.online()
-                || generation != self.generation()
-            {
-                return Err(err);
-            }
-            retry = false;
-            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            anyhow::ensure!(generation == self.generation(), "连接已变更，请刷新");
-        }
+        Ok(self.catalog_get::<Wrap>("/api/chat/projects").await?.projects)
     }
 
     pub async fn save_project(&self, id: &str, name: &str, roots: &[String]) -> Result<Project> {
@@ -774,13 +754,7 @@ impl ApiClient {
         if let Some(cursor) = query.cursor.filter(|cursor| !cursor.is_empty()) {
             first_path.push_str(&format!("&cursor={}", url_encode(cursor)));
         }
-        let resp = self
-            .request(Method::GET, &first_path)
-            .await?
-            .timeout(SESSION_RPC_TIMEOUT)
-            .send()
-            .await?;
-        let mut result: SessionListResponse = Self::check_json(resp, None).await?;
+        let mut result: SessionListResponse = self.catalog_get(&first_path).await?;
         let mut seen: std::collections::HashSet<_> =
             result.sessions.iter().map(|i| i.id.clone()).collect();
         while !result.next_cursor.is_empty() {
@@ -794,19 +768,11 @@ impl ApiClient {
             } else {
                 break;
             };
-            let resp = self
-                .request(
-                    Method::GET,
-                    &format!(
-                        "{base_path}&limit={next_limit}&cursor={}",
-                        url_encode(&result.next_cursor)
-                    ),
-                )
-                .await?
-                .timeout(SESSION_RPC_TIMEOUT)
-                .send()
-                .await?;
-            let page: SessionListResponse = Self::check_json(resp, None).await?;
+            let path = format!(
+                "{base_path}&limit={next_limit}&cursor={}",
+                url_encode(&result.next_cursor)
+            );
+            let page: SessionListResponse = self.catalog_get(&path).await?;
             if page.next_cursor == result.next_cursor {
                 return Err(anyhow!("任务分页游标未推进"));
             }
@@ -2157,6 +2123,7 @@ impl ApiClient {
         if let Some(r) = &self.remote {
             anyhow::ensure!(!info.token.is_empty(), "轮换结果未知，请从目标本机恢复");
             self.endpoint.write().unwrap().token = info.token.clone();
+            self.endpoint_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             r.retry.notify_one();
             if r.remembered.load(std::sync::atomic::Ordering::Acquire) {
                 let key = r.profile.credential_key();

@@ -397,7 +397,7 @@ impl TukaApp {
                                 if reload {
                                     if side.is_some() {
                                         this.load_side_chat_detail(&sid, cx);
-                                        this.refresh_side_chats(cx);
+                                        this.load_side_chats(Intent::Changed, cx);
                                         this.send_next_queued_side_chat_message(sid.clone(), cx);
                                     } else {
                                         this.reload_session(sid.clone(), None, cx);

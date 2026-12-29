@@ -1,4 +1,6 @@
-use crate::api::client::{ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming, SessionListQuery};
+use crate::api::client::{
+    ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming, SessionListQuery,
+};
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::macos_permissions::{self, DeveloperToolStatus, MacOsPermissionStatus};
@@ -98,6 +100,8 @@ mod directory_picker;
 mod driver;
 mod instances;
 mod mcp;
+mod page_read;
+use page_read::{Intent, ListKey, PageRead, Reads, ViewKey};
 mod quick_search;
 mod quote;
 mod right_workbench;
@@ -313,20 +317,22 @@ struct TaskList {
     loading_more: bool,
     generation: u64,
     initial_load_logged: bool,
+    first_page: PageRead<ListKey>,
+    error: Option<String>,
 }
 
 /// Both the branch badge and its directory fallback belong to the same workspace.
 #[derive(Default)]
 struct WorkspacePreview {
     // Sessions can have frozen roots distinct from the current project configuration.
-    target: (String, String, u64),
+    target: (String, String, page_read::Target),
     context: WorkspaceContext,
     git: WorkspaceGitStatus,
     git_request: u64,
 }
 
 impl WorkspacePreview {
-    fn begin_git(&mut self, project: &str, session: &str, generation: u64) -> u64 {
+    fn begin_git(&mut self, project: &str, session: &str, generation: page_read::Target) -> u64 {
         let target = (project.to_owned(), session.to_owned(), generation);
         if self.target != target {
             self.target = target;
@@ -491,7 +497,6 @@ pub struct TukaApp {
     projects_loaded: bool,
     projects_error: Option<String>,
     projects_generation: u64,
-    projects_request: u64,
     pending_restore_project: Option<String>,
     selected_project: String,
     collapsed_projects: BTreeSet<String>,
@@ -532,7 +537,6 @@ pub struct TukaApp {
     memories_version: u64,
     memory_workspace: MemoryWorkspaceState,
     memory_request: u64,
-    memory_list_request: u64,
     memory_search_request: u64,
     memory_search_task: Option<gpui::Task<()>>,
     allow_unbound_dm_draft: bool,
@@ -553,6 +557,7 @@ pub struct TukaApp {
     // Inputs
     search: QuickSearch,
     list_generation: u64,
+    reads: Reads,
     composer_input: Entity<TextareaState>,
     slash_menu: SlashCommandMenu,
     settings_inputs: SettingsInputs,
@@ -1010,7 +1015,6 @@ impl TukaApp {
             projects_loaded: false,
             projects_error: None,
             projects_generation: 0,
-            projects_request: 0,
             pending_restore_project,
             selected_project: String::new(),
             collapsed_projects: preferences.sidebar_collapsed_projects.clone(),
@@ -1050,7 +1054,6 @@ impl TukaApp {
             memories_version: 0,
             memory_workspace: MemoryWorkspaceState::new(),
             memory_request: 0,
-            memory_list_request: 0,
             memory_search_request: 0,
             memory_search_task: None,
             allow_unbound_dm_draft: false,
@@ -1071,6 +1074,7 @@ impl TukaApp {
             driver: None,
             search,
             list_generation: 0,
+            reads: Reads::default(),
             composer_input,
             slash_menu: SlashCommandMenu::default(),
             settings_inputs,
@@ -1221,15 +1225,26 @@ impl TukaApp {
 
     fn refresh_sessions_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.window_visible {
-            self.refresh_sessions(cx);
+            self.load_sessions(Intent::Changed, cx);
         } else {
             self.hidden_refresh_sessions = true;
         }
     }
 
+    fn view_key(&self) -> ViewKey {
+        ViewKey {
+            target: self.api.read_generation(),
+            page: self.active_page,
+            tab: (self.active_page == ActivePage::Settings).then_some(self.settings_tab),
+            epoch: self.view_epoch,
+            project: self.selected_project.clone(),
+            session: self.current_vm.session_id.clone(),
+        }
+    }
+
     fn refresh_git_status_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.window_visible {
-            self.refresh_git_status(cx);
+            self.load_git_status(Intent::Changed, cx);
         } else {
             self.hidden_refresh_git = true;
         }
@@ -1237,7 +1252,7 @@ impl TukaApp {
 
     fn refresh_management_tabs_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.window_visible {
-            self.refresh_management_tabs(cx);
+            self.load_management_tabs(Intent::Changed, cx);
         } else {
             self.hidden_refresh_mgmt = true;
         }
@@ -1265,13 +1280,13 @@ impl TukaApp {
             self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
             self.refresh_codex_usage(UsageRefresh::PageOpen, cx);
             if std::mem::take(&mut self.hidden_refresh_sessions) {
-                self.refresh_sessions(cx);
+                self.load_sessions(Intent::Changed, cx);
             }
             if std::mem::take(&mut self.hidden_refresh_git) {
-                self.refresh_git_status(cx);
+                self.load_git_status(Intent::Changed, cx);
             }
             if std::mem::take(&mut self.hidden_refresh_mgmt) {
-                self.refresh_management_tabs(cx);
+                self.load_management_tabs(Intent::Changed, cx);
             }
             if std::mem::take(&mut self.hidden_ui_dirty) {
                 cx.notify();
@@ -2345,6 +2360,9 @@ impl TukaApp {
                             refreshed.insert(sid, q);
                         }
                     }
+                    let changed = initial.len() != refreshed.len() || refreshed.iter().any(|(sid, q)| {
+                        initial.get(sid) != Some(&q.request_id)
+                    });
                     this.pending_questions = refreshed;
                     let live_req_ids: HashSet<_> = this
                         .pending_questions
@@ -2367,7 +2385,9 @@ impl TukaApp {
                         .retain(|req_id, _| live_req_ids.contains(req_id));
                     prune_stale_reply_banners(&mut this.action_banners, &this.pending_questions);
                     this.notify_if_visible(cx);
-                    this.refresh_sessions_if_visible(cx);
+                    if changed {
+                        this.refresh_sessions_if_visible(cx);
+                    }
                 });
             }
         })
@@ -2401,7 +2421,13 @@ impl TukaApp {
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
-        let generation = self.api.generation();
+        self.load_models(Intent::Read, None, cx);
+    }
+
+    fn load_models(&mut self, intent: Intent, side: Option<String>, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        let generation = key.target;
+        let Some(ticket) = self.reads.models.begin((key, side), intent) else { return };
         let api = self.api.clone();
         let rt = self.rt.clone();
         let window_id = self.window_handle.window_id();
@@ -2424,7 +2450,8 @@ impl TukaApp {
             let ok = matches!(&result, Ok(Ok(_)));
             let apply_at = Instant::now();
             let applied = this.update(cx, |this, cx| {
-                if this.api.generation() != generation {
+                let Some(_) = this.reads.models.finish(ticket) else { return };
+                if this.api.read_generation() != generation {
                     return;
                 }
                 this.models_loading = false;
@@ -2512,6 +2539,10 @@ impl TukaApp {
     }
 
     fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        self.load_sessions(Intent::Read, cx);
+    }
+
+    fn load_sessions(&mut self, intent: Intent, cx: &mut Context<Self>) {
         let active_ids: HashSet<_> = self
             .running_sessions
             .iter()
@@ -2529,26 +2560,35 @@ impl TukaApp {
         }
         let query = self.search.server_query(cx);
         if !query.is_empty() {
-            self.refresh_task_list(TaskListScope::Search, query, cx);
+            self.load_task_list(TaskListScope::Search, query, intent, cx);
+            cx.notify();
             return;
         }
+        self.refresh_sidebar_lists(false, intent, cx);
+    }
+
+    fn refresh_sidebar_lists(&mut self, only_missing: bool, intent: Intent, cx: &mut Context<Self>) {
+        let mut scopes = Vec::new();
         if matches!(self.task_filter, TaskFilter::Active | TaskFilter::Unread) {
-            self.refresh_task_list(TaskListScope::Pinned, String::new(), cx);
+            scopes.push(TaskListScope::Pinned);
         }
         if self.task_filter == TaskFilter::Active {
             // Project and global previews can omit older unread sessions.
-            self.refresh_task_list(TaskListScope::Unread, String::new(), cx);
+            scopes.push(TaskListScope::Unread);
         }
         if self.sidebar_group_by == SidebarGroupBy::Project {
-            let projects: Vec<_> = std::iter::once(String::new())
-                .chain(self.projects.iter().map(|project| project.id.clone()))
-                .collect();
-            for id in projects {
-                self.refresh_task_list(TaskListScope::Project(id), String::new(), cx);
-            }
+            scopes.push(TaskListScope::Project(String::new()));
+            scopes.extend(self.projects.iter().map(|p| TaskListScope::Project(p.id.clone())));
         } else {
-            self.refresh_task_list(TaskListScope::Global, String::new(), cx);
+            scopes.push(TaskListScope::Global);
         }
+        for scope in scopes {
+            if only_missing && self.task_lists.get(&scope).is_some_and(|list| list.error.is_none()) {
+                continue;
+            }
+            self.load_task_list(scope, String::new(), intent, cx);
+        }
+        cx.notify();
     }
 
     fn ensure_active_session_metadata(&mut self, session_id: String, cx: &mut Context<Self>) {
@@ -2579,7 +2619,7 @@ impl TukaApp {
                 {
                     if detail.side_chat.is_some() {
                         this.running_sessions.remove(&session_id);
-                        this.refresh_side_chats(cx);
+                        this.load_side_chats(Intent::Changed, cx);
                         cx.notify();
                         return;
                     }
@@ -2674,6 +2714,17 @@ impl TukaApp {
     }
 
     fn refresh_task_list(&mut self, scope: TaskListScope, query: String, cx: &mut Context<Self>) {
+        self.load_task_list(scope, query, Intent::Read, cx);
+        cx.notify();
+    }
+
+    fn load_task_list(
+        &mut self,
+        scope: TaskListScope,
+        query: String,
+        intent: Intent,
+        cx: &mut Context<Self>,
+    ) {
         let api = self.api.clone();
         let rt = self.rt.clone();
         let filter = self.task_filter;
@@ -2689,7 +2740,6 @@ impl TukaApp {
             TaskListScope::Global | TaskListScope::Project(_) => main_list_pinned_filter(filter),
         };
         let list = self.task_lists.entry(scope.clone()).or_default();
-        list.loading_more = false;
         let (expanded, limit_override) = match &scope {
             TaskListScope::Pinned | TaskListScope::Unread => (true, None),
             TaskListScope::Search => (list.show_all, None),
@@ -2699,6 +2749,16 @@ impl TukaApp {
                 Some(list.visible_limit.max(PROJECT_TASK_PREVIEW_LIMIT)),
             ),
         };
+        let api_generation = api.read_generation();
+        let key = ListKey {
+            target: api_generation,
+            filter,
+            query: query.clone(),
+            expanded,
+            limit: limit_override,
+        };
+        let Some(ticket) = list.first_page.begin(key, intent) else { return };
+        list.loading_more = false;
         let log_initial_load = query.is_empty()
             && (scope == TaskListScope::Global
                 || matches!(&scope, TaskListScope::Project(id) if id.is_empty()))
@@ -2708,59 +2768,35 @@ impl TukaApp {
         let queued_at = Instant::now();
         self.list_generation = self.list_generation.wrapping_add(1);
         list.generation = self.list_generation;
-        let api_generation = self.api.generation();
         let expected_query = query.clone();
         let generation = list.generation;
-        let immediate_fetch = query.is_empty().then(|| {
-            let api = api.clone();
-            let request_project = project.clone();
-            rt.spawn(async move {
-                let request_at = Instant::now();
-                let result = api
-                    .list_sessions(SessionListQuery {
-                        project: request_project.as_deref(),
-                        unread,
-                        archived: filter == TaskFilter::Archived,
-                        pinned,
-                        expanded,
-                        limit_override,
-                        ..Default::default()
-                    })
-                    .await;
-                (result, request_at, Instant::now())
-            })
-        });
+        let params = SessionListQuery {
+            unread,
+            archived: filter == TaskFilter::Archived,
+            pinned,
+            expanded,
+            limit_override,
+            ..Default::default()
+        };
+        // Dropping this list's GPUI task cancels only its own HTTP read.
+        let fetch = crate::http::AbortOnDrop(rt.spawn(async move {
+            if !query.is_empty() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            let request_at = Instant::now();
+            let result = api.list_sessions(SessionListQuery {
+                query: &query,
+                project: project.as_deref(),
+                ..params
+            }).await;
+            (result, request_at, Instant::now())
+        }));
         list.loading = Some(cx.spawn(async move |this, cx| {
-            let response = if let Some(fetch_task) = immediate_fetch {
-                fetch_task.await
-            } else {
-                cx.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                let request_project = project.clone();
-                rt.spawn(async move {
-                    let request_at = Instant::now();
-                    let result = api
-                        .list_sessions(SessionListQuery {
-                            query: &query,
-                            project: request_project.as_deref(),
-                            unread,
-                            archived: filter == TaskFilter::Archived,
-                            pinned,
-                            expanded,
-                            limit_override,
-                            cursor: None,
-                        })
-                        .await;
-                    (result, request_at, Instant::now())
-                })
-                .await
+            let (res, request_times) = match fetch.await {
+                Ok((result, start, end)) => (result, Some((start, end))),
+                Err(err) => (Err(err.into()), None),
             };
-            let (res, request_times) = match response {
-                Ok((result, start, end)) => (Ok(result), Some((start, end))),
-                Err(err) => (Err(err), None),
-            };
-            let ok = matches!(&res, Ok(Ok(_)));
+            let ok = res.is_ok();
             let apply_at = Instant::now();
             let applied = this.update(cx, |this, cx| {
                 let deleting = this.deleting_sessions.clone();
@@ -2769,28 +2805,40 @@ impl TukaApp {
                 };
                 if list.generation != generation
                     || this.task_filter != filter
-                    || this.api.generation() != api_generation
+                    || this.api.read_generation() != api_generation
                     || (scope == TaskListScope::Search
                         && (!this.search_visible || this.search.server_query(cx) != expected_query))
                 {
                     return false;
                 }
                 list.loading = None;
+                let Some(dirty) = list.first_page.finish(ticket) else { return false };
                 list.initial_load_logged |= log_initial_load;
                 if scope == TaskListScope::Search {
                     this.search.failed = !ok;
                 }
                 match res {
-                    Ok(Ok(mut page)) => {
+                    Ok(mut page) => {
                         if !deleting.is_empty() {
                             page.sessions.retain(|item| !deleting.contains(&item.id));
                         }
                         list.page = page;
+                        clear_task_list_error(&mut this.task_lists, &scope, &mut this.banner_message);
                     }
-                    Ok(Err(err)) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
-                    Err(err) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
+                    Err(err) => {
+                        let message = format!("加载任务列表失败：{err}");
+                        list.error = Some(message.clone());
+                        this.set_banner(message, true, cx);
+                    }
                 }
-                cx.notify();
+                if dirty {
+                    if this.window_visible {
+                        this.load_task_list(scope, expected_query, Intent::Read, cx);
+                    } else {
+                        this.hidden_refresh_sessions = true;
+                    }
+                }
+                this.notify_if_visible(cx);
                 true
             });
             if log_initial_load && matches!(applied, Ok(true)) {
@@ -2813,13 +2861,26 @@ impl TukaApp {
                 });
             }
         }));
-        cx.notify();
+    }
+
+    fn remove_task_list(&mut self, scope: &TaskListScope) {
+        clear_task_list_error(&mut self.task_lists, scope, &mut self.banner_message);
+        self.task_lists.remove(scope);
+    }
+
+    fn reset_task_lists(&mut self) {
+        if self.banner_message.is_some()
+            && self.task_lists.values().any(|list| list.error == self.banner_message)
+        {
+            self.banner_message = None;
+        }
+        self.task_lists.clear();
     }
 
     fn set_task_filter(&mut self, filter: TaskFilter, cx: &mut Context<Self>) {
         if self.task_filter != filter {
             self.task_filter = filter;
-            self.task_lists.clear();
+            self.reset_task_lists();
         }
         self.refresh_sessions(cx);
     }
@@ -2887,23 +2948,22 @@ impl TukaApp {
         self.list_generation = self.list_generation.wrapping_add(1);
         list.generation = self.list_generation;
         let generation = list.generation;
-        let api_generation = self.api.generation();
+        let api_generation = self.api.read_generation();
         list.loading_more = true;
+        let fetch = crate::http::AbortOnDrop(rt.spawn(async move {
+            api.list_sessions(SessionListQuery {
+                project: project.as_deref(),
+                unread: filter == TaskFilter::Unread,
+                archived: filter == TaskFilter::Archived,
+                pinned,
+                limit_override: Some(needed),
+                cursor: Some(&cursor),
+                ..Default::default()
+            })
+            .await
+        }));
         list.loading = Some(cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    api.list_sessions(SessionListQuery {
-                        project: project.as_deref(),
-                        unread: filter == TaskFilter::Unread,
-                        archived: filter == TaskFilter::Archived,
-                        pinned,
-                        limit_override: Some(needed),
-                        cursor: Some(&cursor),
-                        ..Default::default()
-                    })
-                    .await
-                })
-                .await;
+            let res = fetch.await.map_err(anyhow::Error::from).and_then(|result| result);
             let _ = this.update(cx, |this, cx| {
                 let deleting = this.deleting_sessions.clone();
                 let Some(list) = this.task_lists.get_mut(&scope) else {
@@ -2911,14 +2971,14 @@ impl TukaApp {
                 };
                 if list.generation != generation
                     || this.task_filter != filter
-                    || this.api.generation() != api_generation
+                    || this.api.read_generation() != api_generation
                 {
                     return;
                 }
                 list.loading = None;
                 list.loading_more = false;
                 match res {
-                    Ok(Ok(page)) => {
+                    Ok(page) => {
                         let mut seen: HashSet<_> = list
                             .page
                             .sessions
@@ -2929,14 +2989,13 @@ impl TukaApp {
                             !deleting.contains(&item.id) && seen.insert(item.id.clone())
                         }));
                         list.page.next_cursor = page.next_cursor;
-                    }
-                    Ok(Err(err)) => {
-                        list.visible_limit = prev_limit;
-                        this.set_banner(format!("加载更多任务失败：{err}"), true, cx);
+                        clear_task_list_error(&mut this.task_lists, &scope, &mut this.banner_message);
                     }
                     Err(err) => {
                         list.visible_limit = prev_limit;
-                        this.set_banner(format!("加载更多任务失败：{err}"), true, cx);
+                        let message = format!("加载更多任务失败：{err}");
+                        list.error = Some(message.clone());
+                        this.set_banner(message, true, cx);
                     }
                 }
                 cx.notify();
@@ -2992,7 +3051,7 @@ impl TukaApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(Ok(())) => this.refresh_sessions(cx),
+                    Ok(Ok(())) => this.load_sessions(Intent::Reload, cx),
                     Ok(Err(err)) => {
                         if was_suppressed {
                             this.archived_active_sessions.insert(id.clone());
@@ -3328,11 +3387,18 @@ impl TukaApp {
     }
 
     fn refresh_memories(&mut self, cx: &mut Context<Self>) {
-        self.memory_list_request = self.memory_list_request.wrapping_add(1);
-        let memory_request = self.memory_list_request;
-        self.memory_workspace.refreshing = true;
-        if self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Memory {
-            cx.notify();
+        self.load_memories(Intent::Read, false, cx);
+    }
+
+    fn load_memories(&mut self, intent: Intent, background: bool, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        let generation = key.target;
+        let Some(ticket) = self.reads.memories.begin((key, background), intent) else { return };
+        if !background {
+            self.memory_workspace.refreshing = true;
+            if self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Memory {
+                cx.notify();
+            }
         }
         // Dispatch immediately on tokio so the first hop never waits behind ForegroundExecutor.
         let api = self.api.clone();
@@ -3340,17 +3406,17 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.memory_list_request != memory_request {
-                    return;
-                }
-                let was_refreshing = std::mem::replace(&mut this.memory_workspace.refreshing, false);
+                let Some(dirty) = this.reads.memories.finish(ticket) else { return };
+                let was_refreshing = std::mem::take(&mut this.memory_workspace.refreshing);
+                if this.api.read_generation() != generation { return; }
                 match res {
                     Ok(Ok(memories)) => {
                         let changed = this.apply_memories_list(memories, cx);
                         if changed || was_refreshing {
-                            cx.notify();
+                            this.notify_if_visible(cx);
                         }
                     }
+                    _ if background => this.notify_if_visible(cx),
                     Ok(Err(err)) => {
                         this.set_banner(format!("刷新长期记忆失败：{err}"), true, cx);
                     }
@@ -3358,66 +3424,14 @@ impl TukaApp {
                         this.set_banner(format!("刷新长期记忆失败：{err}"), true, cx);
                     }
                 }
+                if dirty {
+                    if this.window_visible {
+                        this.load_memories(Intent::Read, background, cx);
+                    } else {
+                        this.hidden_refresh_mgmt = true;
+                    }
+                }
             });
-        })
-        .detach();
-    }
-
-    fn refresh_management_tabs(&mut self, cx: &mut Context<Self>) {
-        self.memory_list_request = self.memory_list_request.wrapping_add(1);
-        let memory_request = self.memory_list_request;
-        // Dispatch immediately on tokio and fetch all four endpoints concurrently.
-        let api = self.api.clone();
-        let task = self.rt.spawn(async move {
-            let (schedules, memories, f_bind, f_stat, w_stat) = tokio::join!(
-                api.list_schedules(),
-                api.list_memories(),
-                api.get_feishu_bind(),
-                api.get_feishu_status(),
-                api.get_weixin_status(),
-            );
-            (
-                schedules.unwrap_or_default(),
-                memories.unwrap_or_default(),
-                f_bind.unwrap_or_default(),
-                f_stat.unwrap_or_default(),
-                w_stat.unwrap_or_default(),
-            )
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok((schedules, memories, f_bind, f_stat, w_stat)) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    let mut changed = false;
-                    if this.schedules != schedules {
-                        this.schedules = schedules;
-                        changed = true;
-                    }
-                    if this.memory_list_request == memory_request {
-                        if this.memory_workspace.refreshing {
-                            this.memory_workspace.refreshing = false;
-                            changed = true;
-                        }
-                        if this.apply_memories_list(memories, cx) {
-                            changed = true;
-                        }
-                    }
-                    if this.feishu_bind != f_bind {
-                        this.feishu_bind = f_bind;
-                        changed = true;
-                    }
-                    if this.feishu_status != f_stat {
-                        this.feishu_status = f_stat;
-                        changed = true;
-                    }
-                    if this.weixin_status != w_stat {
-                        this.weixin_status = w_stat;
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -3682,7 +3696,7 @@ impl TukaApp {
                         if changed { this.notify_if_visible(cx); }
                         if let Some(parent) = parent_sid {
                             if parent == this.current_vm.session_id && this.window_visible {
-                                this.refresh_side_chats(cx);
+                                this.load_side_chats(Intent::Changed, cx);
                             }
                         } else {
                             this.refresh_sessions_if_visible(cx);
@@ -3942,7 +3956,7 @@ impl TukaApp {
                                         if restart_required {
                                             this.restart_sidecar_for_openai_oauth(cx);
                                         } else {
-                                            this.refresh_models(cx);
+                                            this.load_models(Intent::Reload, None, cx);
                                             if !active_label.is_empty() {
                                                 this.set_banner(
                                                     format!(
@@ -4024,7 +4038,7 @@ impl TukaApp {
                                 this.sync_run(sid,cx);
                             }
                             if evt.payload["parentSessionId"] == this.current_vm.session_id && this.window_visible {
-                                this.refresh_side_chats(cx);
+                                this.load_side_chats(Intent::Changed, cx);
                             }
                         }
                         "run_started" => {
@@ -4049,7 +4063,7 @@ impl TukaApp {
                                         }
                                     }
                                     if parent_sid == this.current_vm.session_id {
-                                        this.refresh_side_chats(cx);
+                                        this.load_side_chats(Intent::Changed, cx);
                                     }
                                 } else {
                                     if evt.payload["source"] == "manual_compaction" {
@@ -4072,7 +4086,7 @@ impl TukaApp {
                         "session_navigation_updated" => {
                             if let Some(parent) = evt.payload["parentSessionId"].as_str() {
                                 if parent == this.current_vm.session_id && this.window_visible {
-                                    this.refresh_side_chats(cx);
+                                    this.load_side_chats(Intent::Changed, cx);
                                 }
                             } else {
                                 this.refresh_sessions_if_visible(cx);
@@ -4101,7 +4115,7 @@ impl TukaApp {
                                 .and_then(|v| v.as_str())
                                 == Some(this.current_vm.session_id.as_str())
                             {
-                                this.refresh_side_chats(cx);
+                                this.load_side_chats(Intent::Changed, cx);
                                 changed = true;
                             }
                         }
@@ -4144,7 +4158,7 @@ impl TukaApp {
                                 .and_then(|v| v.as_str())
                                 == Some(this.current_vm.session_id.as_str())
                             {
-                                this.refresh_side_chats(cx);
+                                this.load_side_chats(Intent::Changed, cx);
                             }
                             if !is_side_chat {
                                 this.refresh_sessions_if_visible(cx);
@@ -4193,7 +4207,7 @@ impl TukaApp {
                                     }
                                 }
                                 if parent_id == this.current_vm.session_id {
-                                    this.refresh_side_chats(cx);
+                                    this.load_side_chats(Intent::Changed, cx);
                                 }
                                 changed = true;
                             } else {
@@ -5106,7 +5120,7 @@ impl TukaApp {
             }
             self.refresh_memories(cx);
         } else {
-            self.refresh_management_tabs(cx);
+            self.load_management_tabs(Intent::Read, cx);
         }
         cx.notify();
     }
@@ -5912,7 +5926,7 @@ impl TukaApp {
                     Ok(Err(err)) => {
                         if err.to_string().contains("会话不存在") {
                             this.remove_session_locally(&requested_id, cx);
-                            this.refresh_sessions(cx);
+                            this.load_sessions(Intent::Reload, cx);
                         }
                         this.set_banner(format!("加载会话失败：{err}"), true, cx);
                         "request_error"
@@ -6755,7 +6769,7 @@ impl TukaApp {
                                 }
                                 this.refresh_sessions_if_visible(cx);
                                 if !title_only_update {
-                                    this.refresh_workspace(cx);
+                                    this.load_workspace(Intent::Reload, cx);
                                 }
                             }
                             RunStreamMessage::Event(_) => {
@@ -7940,7 +7954,7 @@ impl TukaApp {
                                             this.current_vm.title = updated_name.clone();
                                         }
                                         this.apply_session_title_locally(&sid, &updated_name);
-                                        this.refresh_sessions(cx);
+                                        this.load_sessions(Intent::Reload, cx);
                                         this.set_banner("对话已重命名", false, cx);
                                     }
                                     Ok(Err(err)) => {
@@ -8128,7 +8142,7 @@ impl TukaApp {
                 this.database_encrypted =
                     crate::database::encrypted(std::path::Path::new(&this.api.endpoint().data_dir));
                 if converting {
-                    this.refresh_sessions(cx);
+                    this.load_sessions(Intent::Reload, cx);
                 }
                 match result {
                     Ok(Ok(message)) => this.set_banner(message, false, cx),
@@ -8171,7 +8185,7 @@ impl TukaApp {
                     if let Some(settings) = updated {
                         this.settings = settings;
                     }
-                    this.refresh_models(cx);
+                    this.load_models(Intent::Reload, None, cx);
                     should_refresh_window = true;
                     this.set_banner("ChatGPT 订阅授权成功，OpenAI 已就绪", false, cx);
                     cx.notify();
@@ -8296,7 +8310,7 @@ impl TukaApp {
                         if restarted && !this.api.endpoint().managed {
                             this.pending_restart(cx)
                         } else if restarted {
-                            this.refresh_models(cx);
+                            this.load_models(Intent::Reload, None, cx);
                             this.refresh_settings_and_feishu(window, cx);
                             this.set_banner(
                                 format!("已切换 ChatGPT 账号至 {label}，本地引擎已重启"),
@@ -8401,7 +8415,7 @@ impl TukaApp {
                         if restarted && !this.api.endpoint().managed {
                             this.pending_restart(cx)
                         } else if restarted {
-                            this.refresh_models(cx);
+                            this.load_models(Intent::Reload, None, cx);
                             this.refresh_settings_and_feishu(window, cx);
                             this.set_banner("已退出 ChatGPT 订阅登录，本地引擎已重启", false, cx);
                         } else if let Some(next_label) = remaining_active {
@@ -9568,14 +9582,14 @@ impl TukaApp {
                         }
                         if memory_only && !restarted {
                             if this.settings.memory.enabled {
-                                this.refresh_memories(cx);
+                                this.load_memories(Intent::Reload, false, cx);
                             }
                         } else if !default_only || restarted {
-                            this.refresh_models(cx);
+                            this.load_models(Intent::Reload, None, cx);
                             this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                             this.refresh_settings_and_feishu(window, cx);
                             if saved_memory_enabled || restarted {
-                                this.refresh_management_tabs(cx);
+                                this.load_management_tabs(Intent::Reload, cx);
                             }
                         }
                         if restarted && !this.api.endpoint().managed {
@@ -9869,9 +9883,7 @@ impl TukaApp {
                                                     }
                                                     this.collapsed_projects.remove(&id);
                                                     this.pinned_projects.remove(&id);
-                                                    this.task_lists.remove(
-                                                        &TaskListScope::Project(id.clone()),
-                                                    );
+                                                    this.remove_task_list(&TaskListScope::Project(id.clone()));
                                                     if this.active_page == ActivePage::Projects
                                                         && this.project_edit_id == id
                                                     {
@@ -9879,12 +9891,12 @@ impl TukaApp {
                                                         this.project_roots.clear();
                                                         this.return_to_chat(window, cx);
                                                     }
-                                                    this.refresh_projects(cx);
+                                                    this.load_projects(Intent::Reload, cx);
                                                     if was_selected {
                                                         if !this.current_vm.running {
                                                             this.start_new_chat(cx);
                                                         } else {
-                                                            this.refresh_workspace(cx);
+                                                            this.load_workspace(Intent::Reload, cx);
                                                         }
                                                     }
                                                     if let Some(name) = project_name_done.as_deref()
@@ -9943,22 +9955,22 @@ impl TukaApp {
                                                 _ => {}
                                             }
                                             if is_memory_delete {
-                                                this.refresh_memories(cx);
+                                                this.load_memories(Intent::Reload, false, cx);
                                             } else {
-                                                this.refresh_sessions(cx);
-                                                this.refresh_management_tabs(cx);
+                                                this.load_sessions(Intent::Reload, cx);
+                                                this.load_management_tabs(Intent::Reload, cx);
                                             }
                                             this.set_banner(banner, false, cx);
                                         }
                                         Ok(Err(err)) => {
                                             if matches!(target, DeleteTarget::Session(_)) {
-                                                this.refresh_sessions(cx);
+                                                this.load_sessions(Intent::Reload, cx);
                                             }
                                             this.set_banner(format!("删除失败：{err}"), true, cx)
                                         }
                                         Err(err) => {
                                             if matches!(target, DeleteTarget::Session(_)) {
-                                                this.refresh_sessions(cx);
+                                                this.load_sessions(Intent::Reload, cx);
                                             }
                                             this.set_banner(format!("删除未完成：{err}"), true, cx)
                                         }
@@ -9974,16 +9986,21 @@ impl TukaApp {
     }
 
     fn refresh_projects(&mut self, cx: &mut Context<Self>) {
-        let generation = self.api.generation();
+        self.load_projects(Intent::Read, cx);
+    }
+
+    fn load_projects(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        let generation = key.target;
+        let Some(ticket) = self.reads.projects.begin(key, intent) else { return };
         let api = self.api.clone();
-        self.projects_generation = generation;
+        self.projects_generation = generation.0;
         if let Some(previous) = self.projects_error.take()
             && self.banner_message.as_ref() == Some(&previous)
         {
             self.banner_message = None;
         }
-        self.projects_request += 1;
-        let request = self.projects_request;
+        let request = ticket;
         let window_id = self.window_handle.window_id();
         let start = Instant::now();
         let task = self.rt.spawn(async move { api.list_projects().await });
@@ -9991,14 +10008,14 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                let current =
-                    this.api.generation() == generation && this.projects_request == request;
+                let Some(_) = this.reads.projects.finish(ticket) else { return };
+                let current = this.api.read_generation() == generation;
                 let count = result.as_ref().ok().map(Vec::len);
                 let total_ms = start.elapsed().as_millis();
                 this.rt.spawn_blocking(move || {
                     tracing::info!(
                         target: "tuka::bootstrap",
-                        operation = "project_list", ?window_id, generation, request,
+                        operation = "project_list", ?window_id, generation = generation.0, request,
                         applied = current, ok = count.is_some(), ?count, total_ms,
                         "desktop_bootstrap"
                     );
@@ -10008,6 +10025,7 @@ impl TukaApp {
                 }
                 match result {
                     Ok(projects) => {
+                        let bootstrap = !this.projects_loaded && intent == Intent::Read;
                         this.projects_loaded = true;
                         let selected_removed = !this.selected_project.is_empty()
                             && !projects.iter().any(|p| p.id == this.selected_project);
@@ -10017,8 +10035,9 @@ impl TukaApp {
                         for project in removed {
                             this.collapsed_projects.remove(&project.id);
                             this.pinned_projects.remove(&project.id);
-                            this.task_lists
-                                .remove(&TaskListScope::Project(project.id.clone()));
+                            let scope = TaskListScope::Project(project.id.clone());
+                            clear_task_list_error(&mut this.task_lists, &scope, &mut this.banner_message);
+                            this.task_lists.remove(&scope);
                         }
                         this.projects = projects;
                         let valid_projects: HashSet<_> =
@@ -10054,7 +10073,13 @@ impl TukaApp {
                         if this.sidebar_group_by == SidebarGroupBy::Project
                             && this.search.server_query(cx).is_empty()
                         {
-                            this.refresh_sessions(cx);
+                            if bootstrap {
+                                // bootstrap_data already started the pinned, unread and
+                                // unbound previews in parallel with the project request.
+                                this.refresh_sidebar_lists(true, Intent::Read, cx);
+                            } else {
+                                this.load_sessions(intent, cx);
+                            }
                         } else {
                             cx.notify();
                         }
@@ -10072,10 +10097,17 @@ impl TukaApp {
     }
 
     fn refresh_workspace(&mut self, cx: &mut Context<Self>) {
+        self.load_workspace(Intent::Read, cx);
+    }
+
+    fn load_workspace(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        let generation = key.target;
+        self.load_git_status(intent, cx);
+        let Some(ticket) = self.reads.workspace.begin(key, intent) else { return };
         let api = self.api.clone();
         let project = self.selected_project.clone();
         let session = self.current_vm.session_id.clone();
-        let generation = api.generation();
         self.terminal.route = None;
         self.terminal.detach(cx);
         self.context_request += 1;
@@ -10089,11 +10121,12 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                let Some(_) = this.reads.workspace.finish(ticket) else { return };
                 if this.context_request != request {
                     return;
                 }
                 this.workspace_loading = false;
-                if this.terminal_source() != source || this.api.generation() != generation {
+                if this.terminal_source() != source || this.api.read_generation() != generation {
                     cx.notify();
                     return;
                 }
@@ -10109,14 +10142,19 @@ impl TukaApp {
             });
         })
         .detach();
-        self.refresh_git_status(cx);
     }
 
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        self.load_git_status(Intent::Read, cx);
+    }
+
+    fn load_git_status(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        let generation = key.target;
+        let Some(ticket) = self.reads.git.begin(key, intent) else { return };
         let api = self.api.clone();
         let project = self.selected_project.clone();
         let session = self.current_vm.session_id.clone();
-        let generation = api.generation();
         let request = self.workspace.begin_git(&project, &session, generation);
         self.git_loading = true;
         cx.notify();
@@ -10127,7 +10165,8 @@ impl TukaApp {
             let status = task.await.ok().and_then(Result::ok);
             let loaded = status.is_some();
             let _ = this.update(cx, |this, cx| {
-                if this.api.generation() != generation
+                let Some(dirty) = this.reads.git.finish(ticket) else { return };
+                if this.api.read_generation() != generation
                     || !this.workspace.finish_git(request, status)
                 {
                     return;
@@ -10139,7 +10178,14 @@ impl TukaApp {
                 {
                     this.fetch_git_diff_for_tab(repo_root, path, cx);
                 }
-                cx.notify();
+                if dirty {
+                    if this.window_visible {
+                        this.refresh_git_status(cx);
+                    } else {
+                        this.hidden_refresh_git = true;
+                    }
+                }
+                this.notify_if_visible(cx);
             });
         })
         .detach();
@@ -10346,12 +10392,12 @@ impl TukaApp {
                             this.projects.push(project);
                             this.projects.sort_by(|a, b| a.name.cmp(&b.name));
                         }
-                        this.refresh_projects(cx);
+                        this.load_projects(Intent::Reload, cx);
                         if !this.current_vm.running {
                             this.start_new_chat(cx);
                         } else {
                             this.return_to_chat(window, cx);
-                            this.refresh_workspace(cx);
+                            this.load_workspace(Intent::Reload, cx);
                         }
                         this.composer_input.focus_handle(cx).focus(window, cx);
                         this.set_banner(format!("已打开项目「{project_name}」"), false, cx);
@@ -10437,9 +10483,9 @@ impl TukaApp {
                             this.project_roots = updated.roots.clone();
                         }
                         if this.selected_project == updated.id {
-                            this.refresh_workspace(cx);
+                            this.load_workspace(Intent::Reload, cx);
                         }
-                        this.refresh_projects(cx);
+                        this.load_projects(Intent::Reload, cx);
                         this.set_banner(
                             format!("已向「{}」添加 {added_count} 个目录", updated.name),
                             false,
@@ -10481,7 +10527,7 @@ impl TukaApp {
                         let project_name = project.name.clone();
                         this.collapsed_projects.remove(&project.id);
                         this.selected_project = project.id;
-                        this.refresh_projects(cx);
+                        this.load_projects(Intent::Reload, cx);
                         this.start_new_chat(cx);
                         this.set_banner(
                             format!("项目「{project_name}」已保存。已有任务继续使用原工作区。"),
@@ -14700,7 +14746,7 @@ impl TukaApp {
                                                     this.pending_rollback_restore
                                                         .insert(sid.clone(), restore);
                                                 }
-                                                this.refresh_workspace(cx);
+                                                this.load_workspace(Intent::Reload, cx);
                                             } else if let Some(restore) = restore {
                                                 this.drafts.insert(
                                                     sid.clone(),
@@ -14712,7 +14758,7 @@ impl TukaApp {
                                                 this.pending_rollback_restore
                                                     .insert(sid.clone(), restore);
                                             }
-                                            this.refresh_sessions(cx);
+                                            this.load_sessions(Intent::Reload, cx);
                                             this.set_banner("已回滚到选定轮次", false, cx);
                                         }
                                         Ok(Err(err)) => {
@@ -18700,7 +18746,7 @@ impl TukaApp {
                         this.memory_workspace
                             .recompute_edit_metrics(&this.settings_inputs, cx);
                         if stale_list {
-                            this.refresh_memories(cx);
+                            this.load_memories(Intent::Reload, false, cx);
                         }
                         cx.notify();
                     }
@@ -19012,7 +19058,7 @@ impl TukaApp {
                         clear_memory_inputs(&this.settings_inputs, window, cx);
                         this.memory_workspace
                             .recompute_edit_metrics(&this.settings_inputs, cx);
-                        this.refresh_memories(cx);
+                        this.load_memories(Intent::Reload, false, cx);
                         this.set_banner(
                             if creating {
                                 "记忆已添加"
@@ -19025,7 +19071,7 @@ impl TukaApp {
                     }
                     Ok(Err(err)) => {
                         let msg = err.to_string();
-                        this.refresh_memories(cx);
+                        this.load_memories(Intent::Reload, false, cx);
                         if msg.contains("revision") || msg.contains("409") || msg.contains("conflict")
                         {
                             this.memory_workspace.conflict_notice = Some(
@@ -19613,7 +19659,7 @@ impl TukaApp {
                             Ok(Ok(_)) => {
                                 let _ = this.update_in(cx, |this, window, cx| {
                                     this.reset_schedule_form(window, cx);
-                                    this.refresh_management_tabs(cx);
+                                    this.load_management_tabs(Intent::Reload, cx);
                                     this.set_banner("定时任务已创建", false, cx);
                                 });
                             }
@@ -19636,7 +19682,7 @@ impl TukaApp {
                             .await;
                         let _ = this.update(cx, |this, cx| match res {
                             Ok(Ok(_)) => {
-                                this.refresh_management_tabs(cx);
+                                this.load_management_tabs(Intent::Reload, cx);
                                 this.set_banner("已触发定时任务后台执行", false, cx);
                             }
                             Ok(Err(err)) => this.set_banner(format!("执行失败：{err}"), true, cx),
@@ -21120,7 +21166,7 @@ impl Render for TukaApp {
                     self.reload_session(self.current_vm.session_id.clone(), None, cx)
                 }
             } else {
-                self.refresh_models(cx);
+                self.load_models(Intent::Reload, None, cx);
                 self.refresh_settings_and_feishu(window, cx)
             }
         }
@@ -21879,7 +21925,7 @@ fn populate_sidebar_view_menu(
                         if this.sidebar_group_by != group {
                             this.sidebar_group_by = group;
                             this.save_window_preferences(window, false, cx);
-                            this.task_lists.clear();
+                            this.reset_task_lists();
                             this.refresh_sessions(cx);
                             if group == SidebarGroupBy::Project
                                 && this.api.remote.is_some()
@@ -22120,6 +22166,18 @@ fn push_nav_entry(history: &mut Vec<NavEntry>, index: &mut usize, entry: NavEntr
     *index = history.len().saturating_sub(1);
 }
 
+fn clear_task_list_error(
+    lists: &mut HashMap<TaskListScope, TaskList>,
+    scope: &TaskListScope,
+    banner: &mut Option<String>,
+) {
+    if let Some(previous) = lists.get_mut(scope).and_then(|list| list.error.take())
+        && banner.as_ref() == Some(&previous)
+    {
+        *banner = lists.values().find_map(|list| list.error.clone());
+    }
+}
+
 fn prune_session_from_task_lists(
     task_lists: &mut HashMap<TaskListScope, TaskList>,
     session_id: &str,
@@ -22187,26 +22245,47 @@ mod tests {
             branch: name.into(),
             ..Default::default()
         });
-        let first = preview.begin_git("a", "", 0);
+        let first = preview.begin_git("a", "", (0, 0));
         assert!(preview.finish_git(first, branch("feature/a")));
         preview.context.roots.push("/a".into());
-        let slow_a = preview.begin_git("a", "", 0);
+        let slow_a = preview.begin_git("a", "", (0, 0));
         assert_eq!(preview.git.branch, "feature/a"); // same-target refresh doesn't flicker
 
-        let b = preview.begin_git("b", "", 0);
+        let b = preview.begin_git("b", "", (0, 0));
         assert!(!preview.git.is_repo);
         assert!(preview.context.roots.is_empty()); // no stale directory fallback either
         assert!(preview.finish_git(b, branch("main")));
         assert!(!preview.finish_git(slow_a, branch("feature/a")));
         assert_eq!(preview.git.branch, "main");
 
-        let back_to_a = preview.begin_git("a", "", 0);
+        let back_to_a = preview.begin_git("a", "", (0, 0));
         assert!(!preview.finish_git(slow_a, branch("feature/obsolete")));
         assert!(preview.finish_git(back_to_a, None)); // failed request, not the old branch
         assert!(preview.git.branch.is_empty());
-        let default_workspace = preview.begin_git("", "", 0);
+        let old_endpoint = preview.begin_git("a", "", (0, 0));
+        let replaced = preview.begin_git("a", "", (0, 1));
+        assert!(!preview.finish_git(old_endpoint, branch("obsolete")));
+        assert!(preview.finish_git(replaced, branch("new")));
+        let default_workspace = preview.begin_git("", "", (0, 1));
         assert!(preview.finish_git(default_workspace, Some(WorkspaceGitStatus::default())));
         assert!(!preview.git.is_repo);
+    }
+
+    #[test]
+    fn recovered_lists_clear_only_their_own_error() {
+        let mut lists = HashMap::new();
+        let mut banner = Some("中继超时".to_string());
+        for scope in [TaskListScope::Pinned, TaskListScope::Unread] {
+            lists.insert(scope, TaskList { error: banner.clone(), ..Default::default() });
+        }
+        clear_task_list_error(&mut lists, &TaskListScope::Pinned, &mut banner);
+        assert_eq!(banner.as_deref(), Some("中继超时"));
+        clear_task_list_error(&mut lists, &TaskListScope::Unread, &mut banner);
+        assert!(banner.is_none());
+        lists.get_mut(&TaskListScope::Unread).unwrap().error = Some("读取失败".into());
+        banner = Some("保存设置失败".into());
+        clear_task_list_error(&mut lists, &TaskListScope::Unread, &mut banner);
+        assert_eq!(banner.as_deref(), Some("保存设置失败"));
     }
 
     #[test]

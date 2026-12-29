@@ -203,8 +203,8 @@ impl TukaApp {
                         } else if a.project_edit_id == project.id {
                             a.project_roots = project.roots
                         }
-                        a.refresh_projects(cx);
-                        a.refresh_workspace(cx);
+                        a.load_projects(Intent::Reload, cx);
+                        a.load_workspace(Intent::Reload, cx);
                         a.set_banner("远端项目已保存", false, cx)
                     }
                     Ok(Err(e)) => a.set_banner(e.to_string(), true, cx),

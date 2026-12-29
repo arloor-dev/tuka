@@ -38,6 +38,15 @@ flowchart LR
 
 [远程入口管理器](../crates/tukad-rs/src/remote.rs)把监听和隧道接到同一个 `RemoteHandler()`。独立运行的 `tukad` 不一定具备桌面版的全部入口；客户端应读取目标的 `GET /api/chat/capabilities`，区分服务能力 `features` 与当前身份的 `permissions`。
 
+### AI 助手页面的并发读取
+
+同一页面内，只复用**仍在执行、且结果归属与参数完全相同**的读取，不在 HTTP 客户端或 Repository 按 URL 合并，也不缓存已完成的响应。普通重复触发复用当前请求；数据变更通知在对应请求结束后补读一次；写后强刷直接发起新读，旧结果不能覆盖新状态。写操作、命令校验和实时流独立执行。
+
+- 桌面端由每个窗口的 [PageRead](../desktop/src/ui/app_shell/page_read.rs) 管理。侧栏按 `TaskListScope` 隔离置顶、未读、全部、各项目（含无项目）和搜索，另区分连接代际、筛选、搜索词、展开状态和条数。续页使用独立游标，不与首屏合并。各组仍分别并发调用 `GET /api/chat/sessions`，慢组不阻塞其他组。工作区上下文、Git、侧聊、模型和管理页各字段独立刷新，切换会话、项目和设置页签不复用旧请求。
+- Android 由各页面 ViewModel 持有独立读取状态，见 [Android 客户端说明](../android/docs/android-agent-client.md#页面内读取去重)。
+
+桌面端远程项目及会话列表 GET 遇到传输错误或 HTTP 5xx 时，在同一连接代际内最多重试一次。中继连接的建立、升级和传输错误可按 `tuka::relay` 过滤日志。
+
 ### Sidecar 安全握手与单实例保护
 
 - **单实例文件锁**：桌面端通过 `<data_dir>/desktop.lock` 持有 OS 级独占锁（并写入 `desktop.pid`），重复启动会自动激活已有窗口；开发调试时可通过指定独立 `TUKA_DATA_DIR` 或 `TUKA_ALLOW_MULTI_INSTANCE=1` 并行运行。

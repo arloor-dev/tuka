@@ -1397,7 +1397,7 @@ fn main() {
                     .with_writer(std::sync::Mutex::new(file))
                     .with_filter(filter_fn(|metadata| {
                         *metadata.level() <= tracing::Level::INFO
-                            && matches!(metadata.target(), "tuka::session_load" | "tuka::bootstrap")
+                            && matches!(metadata.target(), "tuka::session_load" | "tuka::bootstrap" | "tuka::relay")
                     })),
             ),
             Err(err) => {

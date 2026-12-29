@@ -3117,17 +3117,25 @@ impl TukaApp {
     // ==================== Side Chat Tabs (Full-History Fork, Lazy Persist) ====================
 
     pub(super) fn refresh_side_chats(&mut self, cx: &mut Context<Self>) {
+        self.load_side_chats(Intent::Read, cx);
+    }
+
+    pub(super) fn load_side_chats(&mut self, intent: Intent, cx: &mut Context<Self>) {
         if self.right_wb.restoring {
             return;
         }
-        self.right_wb.side_chats_request += 1;
         let parent_id = self.current_vm.session_id.clone();
         if parent_id.is_empty() {
+            self.right_wb.side_chats_request += 1;
             self.right_wb.side_chats_parent.clear();
             self.right_wb.side_chats.clear();
             self.right_wb.side_chats_loading = false;
             return;
         }
+        let key = self.view_key();
+        let target = key.target;
+        let Some(ticket) = self.reads.sides.begin(key, intent) else { return };
+        self.right_wb.side_chats_request += 1;
         if self.right_wb.side_chats_parent != parent_id {
             self.right_wb.side_chats.clear();
         }
@@ -3135,13 +3143,13 @@ impl TukaApp {
         self.right_wb.side_chats_loading = true;
         let req_id = self.right_wb.side_chats_request;
         let api = self.api.clone();
-        let rt = self.rt.clone();
+        let task = self.rt.spawn(async move { api.list_side_chats(&parent_id).await });
         cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { api.list_side_chats(&parent_id).await })
-                .await;
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.right_wb.side_chats_request != req_id
+                let Some(dirty) = this.reads.sides.finish(ticket) else { return };
+                if this.api.read_generation() != target
+                    || this.right_wb.side_chats_request != req_id
                     || this.right_wb.side_chats_parent != this.current_vm.session_id
                 {
                     return;
@@ -3150,7 +3158,10 @@ impl TukaApp {
                 if let Ok(Ok(items)) = result {
                     this.right_wb.side_chats = items;
                 }
-                cx.notify();
+                if dirty {
+                    this.refresh_side_chats(cx);
+                }
+                this.notify_if_visible(cx);
             });
         })
         .detach();
@@ -4064,7 +4075,7 @@ impl TukaApp {
                         this.load_side_chat_detail(&sid, cx);
                     }
                 }
-                this.refresh_side_chats(cx);
+                this.load_side_chats(Intent::Reload, cx);
                 if (done && !failed) || waiting {
                     this.send_next_queued_side_chat_message(sid.clone(), cx);
                 }
@@ -4218,7 +4229,7 @@ impl TukaApp {
                                     }
                                     this.right_wb.side_chat_tabs.insert(new_sid.clone(), st);
                                     this.right_wb.rekey_side_chat(&key_owned, &new_sid);
-                                    this.refresh_side_chats(cx);
+                                    this.load_side_chats(Intent::Reload, cx);
                                     cx.notify();
                                     false
                                 })
@@ -4470,7 +4481,7 @@ impl TukaApp {
                 if this.window_visible && (done || interrupted && delivery != SideChatDelivery::Rejected) {
                     this.load_side_chat_detail(&state_key, cx);
                 }
-                this.refresh_side_chats(cx);
+                this.load_side_chats(Intent::Reload, cx);
                 if done && !had_error {
                     this.send_next_queued_side_chat_message(state_key.clone(), cx);
                 }
@@ -4540,7 +4551,7 @@ impl TukaApp {
                     this.pending_steers.remove(&side_chat_id);
                     this.compacting_sessions.remove(&side_chat_id);
                     this.right_wb.purge_side_chat(&side_chat_id);
-                    this.refresh_side_chats(cx);
+                    this.load_side_chats(Intent::Reload, cx);
                     cx.notify();
                 }
                 Ok(Err(err)) => {
@@ -4996,7 +5007,7 @@ impl TukaApp {
                                     .icon(Icon::new(IconName::RefreshCw).xsmall())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_git_status(cx);
-                                        this.refresh_side_chats(cx);
+                                        this.load_side_chats(Intent::Reload, cx);
                                         if let Some(cards) = this.task_cards.clone() {
                                             cards.update(cx, |c, cx| c.refresh(cx));
                                         }
@@ -7109,7 +7120,7 @@ impl TukaApp {
                                                 }
                                                 this.sync_run(&sid, cx);
                                                 this.clear_side_question(&tab_key);
-                                                this.refresh_side_chats(cx);
+                                                this.load_side_chats(Intent::Reload, cx);
                                                 this.set_banner("侧边会话已回滚到选定轮次", false, cx);
                                             }
                                             Err(err) => {
@@ -7656,13 +7667,14 @@ impl TukaApp {
 
         let mut bottom_right = h_flex().items_center().gap_1p5().flex_shrink_0();
         if models_error {
+            let side = key.to_owned();
             bottom_right = bottom_right.child(
                 Button::new(named_id(format!("sc-retry-models:{key}")))
                     .secondary()
                     .xsmall()
                     .icon(Icon::new(IconName::RefreshCw).xsmall())
                     .label("重试模型")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_models(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.load_models(Intent::Read, Some(side.clone()), cx))),
             );
         } else if models_loading {
             bottom_right = bottom_right.child(

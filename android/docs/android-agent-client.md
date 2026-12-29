@@ -2,6 +2,14 @@
 
 Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时命令和订阅分离，旧目标才通过 `run_sse` 发送消息。断线不等于停止任务：客户端优先续订 `run-stream`，必要时通过 `run_events` 追赶，最终以持久化会话详情和队列快照为准。
 
+## 页面内读取去重
+
+[PageRead](../app/src/main/java/com/arloor/tuka/feature/PageRead.kt) 由 ViewModel 按显示区域分别持有，普通刷新仅复用相同参数的在途请求，完成后再点刷新会重新读取。数据变更通知在每次在途读取期间最多留一次补刷；写后对账不复用写前快照。没有全局 URL 合并或统一重试拦截器。
+
+- 抽屉是扁平列表，按连接目标、搜索词、仅收藏、游标和条数区分。首屏和更多独立；切换筛选、目标或服务端启动代际会取消过期请求及退避。网络错误或 5xx 沿用 1.2 秒和 2.8 秒两次退避，只重试列表 GET，失败保留已有数据。
+- 聊天详情、显示用运行快照、侧聊列表和模型目录独立，区分会话代际、父会话或模型提供商。命令、编辑租约、删除预检和流恢复仍单独读取所需快照。
+- 助手和设置页不共享模型或目标探测请求。定时任务列表与飞书绑定分别并发，不与设置页合并。记忆列表、详情和编辑前的版本校验分开。
+
 ## 目标与接口路径
 
 `AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[TukaTargetStore](../app/src/main/java/com/arloor/tuka/core/agent/TukaTargetStore.kt) 管理用户配置的目标与当前选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。

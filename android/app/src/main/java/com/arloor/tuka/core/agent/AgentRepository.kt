@@ -396,8 +396,7 @@ class AgentRepository(
 
     suspend fun getSkill(name: String): AgentSkillDetailResponse = AgentSkillDetailResponse(null)
 
-    suspend fun listSchedules(): AgentScheduleListResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun listSchedules(target: TukaTarget = requireTarget()): AgentScheduleListResponse = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/schedules")
             .withTukaAuth(target)
@@ -452,8 +451,7 @@ class AgentRepository(
     }
 
     /** 当前 Tuka 目标的全部长期记忆（元数据，不含正文）。 */
-    suspend fun listMemories(): AgentMemoryListResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun listMemories(target: TukaTarget = requireTarget()): AgentMemoryListResponse = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/memories")
             .withTukaAuth(target)
@@ -506,8 +504,7 @@ class AgentRepository(
             .addPathSegment(path.removePrefix("notes/"))
             .build()
 
-    suspend fun getFeishuBind(): FeishuBindStatus = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun getFeishuBind(target: TukaTarget = requireTarget()): FeishuBindStatus = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/feishu/bind")
             .withTukaAuth(target)
@@ -663,8 +660,7 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun setSessionStarred(sessionId: String, starred: Boolean) = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun setSessionStarred(sessionId: String, starred: Boolean, target: TukaTarget = requireTarget()) = withContext(Dispatchers.IO) {
         val payload = buildJsonObject { put("pinned", starred) }.toString()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addPathSegment(sessionId)

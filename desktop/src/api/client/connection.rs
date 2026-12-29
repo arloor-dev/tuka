@@ -109,6 +109,7 @@ pub(crate) async fn image_bytes(source: &str, max_edge: Option<u32>) -> Result<P
                 remote: Some(route.remote.upgrade().context("实例已关闭")?),
                 endpoint: route.endpoint.upgrade().context("实例已关闭")?,
                 maintenance: Default::default(),
+                endpoint_epoch: Default::default(),
                 local_async: Default::default(),
             },
             route.rt.clone(),

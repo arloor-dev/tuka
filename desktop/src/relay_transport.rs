@@ -1,6 +1,6 @@
 //! Pinned HTTPS over an opaque WebSocket. The loopback adapter only carries
 //! TLS records, so neither it nor the outer HTTP client receives credentials.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Url};
 use rustls::{
@@ -51,7 +51,11 @@ pub fn endpoint_info(base: &str) -> Option<(String, String)> {
 
 pub fn short_pin(fingerprint: &str) -> String {
     if fingerprint.len() >= 12 {
-        format!("{}…{}", &fingerprint[..8], &fingerprint[fingerprint.len() - 4..])
+        format!(
+            "{}…{}",
+            &fingerprint[..8],
+            &fingerprint[fingerprint.len() - 4..]
+        )
     } else {
         fingerprint.to_owned()
     }
@@ -146,28 +150,44 @@ impl Relay {
             .connect_timeout(Duration::from_secs(12))
             .read_timeout(Duration::from_secs(65))
             .build()?;
-        let endpoint = format!("{base}/e2e");
-        let listener = tokio::spawn(async move {
-            let outer = Arc::new(crate::system_proxy::DynamicClient::default());
-            let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    incoming = listener.accept() => {
-                        let Ok((socket, _)) = incoming else { break };
-                        if tasks.len() >= 8 { continue }
-                        let url = endpoint.clone();
-                        let pool = outer.clone();
-                        tasks.spawn(bridge(socket, url, pool));
-                    }
-                    _ = tasks.join_next(), if !tasks.is_empty() => {}
-                }
-            }
-        });
+        let listener = tokio::spawn(serve(listener, format!("{base}/e2e")));
         Ok(Self {
             http,
             origin: format!("https://tuka.invalid:{}", addr.port()),
             listener,
         })
+    }
+}
+
+async fn serve(listener: TcpListener, endpoint: String) {
+    let outer = Arc::new(crate::system_proxy::DynamicClient::default());
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            incoming = listener.accept() => match incoming {
+                Ok((socket, _)) => {
+                    // HTTP/2 handshakes can overlap at startup. JoinSet also
+                    // counts completed bridges until they have been reaped.
+                    tasks.spawn(bridge(socket, endpoint.clone(), outer.clone()));
+                }
+                Err(err) => {
+                    tracing::warn!(target: "tuka::relay", %err, "loopback accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(done) = tasks.join_next(), if !tasks.is_empty() => match done {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let http = err.downcast_ref::<reqwest::Error>();
+                    let io = err.chain().find_map(|e| e.downcast_ref::<std::io::Error>());
+                    tracing::warn!(target: "tuka::relay", stage = %err,
+                        timeout = http.is_some_and(|e| e.is_timeout()),
+                        connect = http.is_some_and(|e| e.is_connect()),
+                        io = ?io.map(std::io::Error::kind), "relay bridge failed");
+                }
+                Err(_) => tracing::warn!(target: "tuka::relay", "relay bridge task failed"),
+            }
+        }
     }
 }
 
@@ -177,6 +197,15 @@ async fn bridge(
     pool: Arc<crate::system_proxy::DynamicClient>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
+    // Don't allocate an upstream connection for an idle/cancelled local dial.
+    let mut first = [0u8; 1];
+    if tokio::time::timeout(Duration::from_secs(12), socket.peek(&mut first))
+        .await
+        .context("loopback first byte timed out")??
+        == 0
+    {
+        return Ok(());
+    }
     let outer = pool
         .get(&url, || {
             let client = Client::builder();
@@ -193,7 +222,8 @@ async fn bridge(
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
         })
-        .await?;
+        .await
+        .context("relay proxy setup")?;
     let key = generate_key();
     let response = outer
         .get(url)
@@ -203,21 +233,31 @@ async fn bridge(
         .header("Sec-WebSocket-Key", &key)
         .timeout(Duration::from_secs(10))
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("relay handshake")?;
     ensure!(
         response.status() == 101
             && response
                 .headers()
                 .get("Sec-WebSocket-Accept")
                 .is_some_and(|v| v.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes()),
-        "中继握手失败"
+        "relay handshake rejected: HTTP {}",
+        response.status().as_u16()
     );
     let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(1 << 20))
         .max_frame_size(Some(1 << 20));
-    let ws =
-        WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, Some(limits))
-            .await;
+    let ws = WebSocketStream::from_raw_socket(
+        response
+            .upgrade()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("relay upgrade")?,
+        Role::Client,
+        Some(limits),
+    )
+    .await;
     let (mut sink, mut source) = ws.split();
     let (mut input, mut output) = socket.into_split();
     let upload = async {
@@ -225,7 +265,7 @@ async fn bridge(
         loop {
             let n = input.read(&mut buf).await?;
             if n == 0 {
-                return Ok(());
+                return Ok::<(), anyhow::Error>(());
             }
             sink.send(Message::binary(buf[..n].to_vec())).await?;
         }
@@ -234,15 +274,23 @@ async fn bridge(
         while let Some(message) = source.next().await {
             match message? {
                 Message::Binary(bytes) => output.write_all(&bytes).await?,
-                Message::Close(_) => break,
+                Message::Close(frame) => {
+                    if let Some(frame) = frame {
+                        let code = u16::from(frame.code);
+                        if code != 1000 {
+                            tracing::warn!(target: "tuka::relay", code, "upstream WebSocket closed");
+                        }
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
-        Ok(())
+        Ok::<(), anyhow::Error>(())
     };
     tokio::select! {
-        result = upload => result,
-        result = download => result,
+        result = upload => result.context("relay upload"),
+        result = download => result.context("relay download"),
     }
 }
 
@@ -250,6 +298,51 @@ async fn bridge(
 mod tests {
     use super::*;
     use crate::targets::{Profile, Transport, pairing};
+
+    #[tokio::test]
+    async fn overlapping_bridges_route_independently_and_close_with_listener() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let upstream = TcpListener::bind("127.0.0.1:0").await?;
+            let local = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = local.local_addr()?;
+            let listener = crate::http::AbortOnDrop(tokio::spawn(serve(
+                local,
+                format!("http://{}/e2e", upstream.local_addr()?),
+            )));
+            let mut clients = Vec::new();
+            let mut peers = Vec::new();
+            // No bridge can finish before all twelve have connected.
+            for id in 0..12u8 {
+                let mut client = TcpStream::connect(addr).await?;
+                client.write_all(&[id]).await?;
+                let mut peer = tokio_tungstenite::accept_async(upstream.accept().await?.0).await?;
+                assert_eq!(peer.next().await.unwrap()?.into_data()[..], [id]);
+                clients.push(client);
+                peers.push(peer);
+            }
+            drop(clients.pop());
+            assert!(
+                peers
+                    .pop()
+                    .unwrap()
+                    .next()
+                    .await
+                    .is_none_or(|result| result.is_err())
+            );
+            for (id, peer) in peers.iter_mut().enumerate().rev() {
+                peer.send(Message::binary(vec![id as u8])).await?;
+            }
+            for (id, client) in clients.iter_mut().enumerate() {
+                assert_eq!(client.read_u8().await?, id as u8);
+            }
+            drop(listener);
+            for mut client in clients {
+                assert_eq!(client.read(&mut [0]).await?, 0);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
 
     #[test]
     fn secure_pairing_binds_generated_credential_to_pin() {
