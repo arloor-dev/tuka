@@ -589,6 +589,122 @@ async fn steering_notifies_other_clients_in_delivery_order() {
 }
 
 #[tokio::test]
+async fn steering_waits_for_foreground_compaction_but_stop_does_not() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            let input = body["input"].to_string();
+            let output = if input.contains("function_call_output") {
+                // Hold the summary until the client has enqueued its steers.
+                let (release, wait) = tokio::sync::oneshot::channel();
+                tx.send((input, release)).unwrap();
+                wait.await.unwrap();
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"fresh-checkpoint"}]})
+            } else if input.contains("fresh-checkpoint") {
+                assert!(input.contains("first-update"));
+                assert!(input.contains("second-update"));
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"updated answer"}]})
+            } else {
+                json!({"type":"function_call","name":"Read","call_id":"read","arguments":"{\"path\":\"task.txt\"}"})
+            };
+            Json(json!({"status":"completed","output":[output]}))
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("project")).unwrap();
+    std::fs::write(temp.path().join("project/task.txt"), "fixture").unwrap();
+    let (child, url, _) = start(temp.path(), &base, &["--trigger-ratio", "0.001"]).await;
+    let timeout = Duration::from_secs(10);
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .unwrap();
+    let begin = |message: &'static str| {
+        let req = c
+            .post(format!("{url}/run_sse"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"message":message}));
+        async move {
+            let mut live = req.send().await.unwrap().error_for_status().unwrap();
+            let mut data = Vec::new();
+            while !data.windows(2).any(|p| p == b"\n\n") {
+                data.extend_from_slice(&live.chunk().await.unwrap().unwrap());
+            }
+            let session = last_frame(std::str::from_utf8(&data).unwrap(), "session");
+            (session, live)
+        }
+    };
+    let ((keep, live), (other, cancelled)) = tokio::join!(begin("keep-run"), begin("stop-run"));
+    let path = format!("{url}/sessions/{}", keep["sessionId"].as_str().unwrap());
+    let other_path = format!("{url}/sessions/{}", other["sessionId"].as_str().unwrap());
+    // Both sessions must enter the summarizer before either can finish.
+    let mut barriers = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (input, release) = tokio::time::timeout(timeout, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        barriers.insert(input.contains("keep-run"), release);
+    }
+    assert_eq!(barriers.len(), 2);
+    for message in ["first-update", "second-update"] {
+        let response = c
+            .post(format!("{path}/steer"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"message":message}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+    let pending = get_json(&c, format!("{path}/run_events")).await;
+    assert_eq!(pending["pendingSteers"][0]["text"], "first-update");
+    assert_eq!(pending["pendingSteers"][1]["text"], "second-update");
+    assert_eq!(
+        pending["events"].as_array().unwrap().last().unwrap()["parts"][0]["status"],
+        "compacting"
+    );
+    c.post(format!("{other_path}/cancel"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        last_frame(&cancelled.text().await.unwrap(), "done")["status"],
+        "cancelled"
+    );
+    barriers.remove(&true).unwrap().send(()).unwrap();
+    let rest = live.text().await.unwrap();
+    assert_eq!(last_frame(&rest, "done")["status"], "completed");
+    assert!(!rest.contains("\"status\":\"failed\""));
+    assert!(
+        rx.try_recv().is_err(),
+        "steering triggered a second summary"
+    );
+    let detail = get_json(&c, path).await;
+    let events = detail["events"].as_array().unwrap();
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().all(|e| e["invocationId"] == keep["runId"]));
+    assert_eq!(events[3]["parts"][0]["type"], "compaction");
+    assert_eq!(events[3]["parts"][0]["status"], "completed");
+    assert_eq!(events[4]["author"], "user");
+    assert_eq!(
+        events[4]["parts"][0]["text"],
+        "first-update\n\nsecond-update"
+    );
+    assert_eq!(events[5]["parts"][0]["text"], "updated answer");
+    stop(child).await;
+    provider.abort();
+}
+
+#[tokio::test]
 async fn local_daemon_parks_and_resumes_after_restart() {
     tokio::time::timeout(Duration::from_secs(20), scenario())
         .await

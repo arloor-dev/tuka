@@ -427,6 +427,9 @@ impl Foreground<'_> {
                     Err(e) => return Err(e),
                 };
                 if let Some(plan) = plan {
+                    if ctx.cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
                     let count = plan.count();
                     agent.notify(
                         ctx,
@@ -435,7 +438,11 @@ impl Foreground<'_> {
                             measured: budget.map(|b| b.measured),
                         },
                     );
-                    match plan.generate(ctx.cancel.clone()).await {
+                    // A live steer cancels the step, not the turn. Finish the
+                    // frozen checkpoint before yielding to the queued input;
+                    // an explicit stop must still cancel generation and commit.
+                    let cancel = ctx.turn_cancel.unwrap_or(ctx.cancel);
+                    match plan.generate(cancel.clone()).await {
                         Ok(mut draft) => {
                             draft.budget_before = budget.map(|b| b.measured);
                             self.progress = self.progress.next(Observation::Validated)?;
@@ -447,6 +454,9 @@ impl Foreground<'_> {
                                 usage,
                             )?;
                             self.progress = self.progress.next(Observation::Committed)?;
+                            if ctx.cancel.is_cancelled() {
+                                return Err(Error::Cancelled);
+                            }
                             // Re-project committed events only. The one-call suffix
                             // stays intact, including steering and temporary images.
                             request.history = session.history(request.route)?;
@@ -475,8 +485,8 @@ impl Foreground<'_> {
                         Err(e) => {
                             self.progress = self.progress.next(Observation::Discarded)?;
                             agent.notify(ctx, Signal::CompactionFailed(e));
-                            if e == Error::Cancelled {
-                                return Err(e);
+                            if e == Error::Cancelled || ctx.cancel.is_cancelled() {
+                                return Err(Error::Cancelled);
                             }
                         }
                     }

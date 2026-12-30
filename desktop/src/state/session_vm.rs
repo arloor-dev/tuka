@@ -417,7 +417,7 @@ pub struct DisplayTurn {
     pub author: String,
     pub mode: Option<String>,
     pub partial: bool,
-    #[cfg(test)]
+    /// Daemon event time for placing transient compactions on reconnect.
     pub timestamp: String,
     /// Plain text for user turns (user bubbles are rendered as selectable text, not Markdown).
     pub user_text: String,
@@ -443,7 +443,6 @@ impl DisplayTurn {
             author: event.author.clone(),
             mode: event.mode.clone(),
             partial: event.partial,
-            #[cfg(test)]
             timestamp: event.timestamp.clone(),
             user_text: String::new(),
             images: Vec::new(),
@@ -1075,6 +1074,47 @@ impl SessionViewModel {
         }
     }
 
+    /// History contains successful checkpoints but not in-flight or failed
+    /// attempts. Reconnecting can replay those *after* their successor was
+    /// already loaded. Only splice the transient notice, never sort history.
+    fn push_turn(&mut self, turn: DisplayTurn) -> usize {
+        let idx = self.turns.len();
+        if turn.segments.is_empty()
+            && turn
+                .compaction
+                .as_ref()
+                .is_some_and(|c| matches!(c.status.as_str(), "compacting" | "failed"))
+            && !turn.invocation_id.is_empty()
+            && let Some(at) = self.turns.iter().position(|other| {
+                if other.invocation_id != turn.invocation_id {
+                    return false;
+                }
+                // Attempt IDs end in the journal revision. Prefer it to
+                // wall time for retries, including same-millisecond events.
+                if other.is_compaction()
+                    && let Some((prefix, rev)) = turn.response_id.rsplit_once(':')
+                    && let Some((other_prefix, other_rev)) = other.response_id.rsplit_once(':')
+                    && prefix == other_prefix
+                    && let (Ok(a), Ok(b)) = (rev.parse::<u64>(), other_rev.parse::<u64>())
+                {
+                    return b > a;
+                }
+                // User steers have no response ID. The daemon stamps both
+                // the stream and the journal in UTC.
+                matches!(
+                    (turn.timestamp.strip_suffix('Z'), other.timestamp.strip_suffix('Z')),
+                    (Some(a), Some(b)) if b > a
+                )
+            })
+        {
+            self.turns.insert(at, turn);
+            self.rebuild_indices();
+            return at;
+        }
+        self.turns.push(turn);
+        idx
+    }
+
     fn apply_partial(&mut self, event: &EventView, dirty: &mut PendingMarkdown) -> bool {
         if !event.response_id.is_empty()
             && event
@@ -1116,8 +1156,12 @@ impl SessionViewModel {
         let mut turn = DisplayTurn::new(event, format!("partial:{resp_key}"), self.revision);
         let idx = self.turns.len();
         apply_parts_incremental(&mut turn, idx, &event.parts, dirty);
-        self.turns.push(turn);
-        self.partial_by_response.insert(resp_key, idx);
+        if turn.is_compaction() && turn.segments.is_empty() {
+            // A replayed notice can shift the indices of buffered text.
+            self.flush_markdown(dirty);
+        }
+        let inserted = self.push_turn(turn);
+        self.partial_by_response.insert(resp_key, inserted);
         false
     }
 
@@ -1256,8 +1300,7 @@ impl SessionViewModel {
         let has_assistant_usage =
             !canonical.is_user() && canonical.usage.as_ref().is_some_and(UsageView::has_tokens);
         if has_visible || has_assistant_usage {
-            let idx = self.turns.len();
-            self.turns.push(canonical);
+            let idx = self.push_turn(canonical);
             self.register_turn_tools(idx);
         }
         if !tool_results_inline.is_empty() {
@@ -3441,6 +3484,90 @@ mod tests {
         vm.apply_event(&started);
         assert_eq!(vm.turns.len(), 3);
         assert_eq!(vm.active_status_label(), "正在压缩上下文…");
+    }
+
+    #[test]
+    fn replayed_compaction_failure_stays_before_steer_and_retry() {
+        let notice = |id: &str, response: &str, status: &str, time: &str| {
+            let mut event = make_event(
+                id,
+                response,
+                "run",
+                "system",
+                status == "compacting",
+                false,
+                vec![EventPart {
+                    part_type: "compaction".into(),
+                    call_id: response.into(),
+                    status: status.into(),
+                    ..text_part("")
+                }],
+            );
+            event.timestamp = format!("2026-12-30T{time}Z");
+            event
+        };
+        let first = "compaction:threshold:run:9";
+        let retry = "compaction:threshold:run:10";
+        let start = notice(first, first, "compacting", "05:56:44.676");
+        let failed = notice(first, first, "failed", "05:57:09.350");
+        let mut steer = make_event(
+            "steer",
+            "",
+            "run",
+            "user",
+            false,
+            false,
+            vec![text_part("update")],
+        );
+        steer.timestamp = "2026-12-30T05:57:09.351Z".into();
+        let success = notice("saved", retry, "completed", "05:58:39.006");
+        let mut tool = make_event(
+            "tool",
+            "run:11",
+            "run",
+            "assistant",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_call".into(),
+                call_id: "read".into(),
+                name: "Read".into(),
+                ..text_part("")
+            }],
+        );
+        tool.timestamp = "2026-12-30T05:58:43.233Z".into();
+        let mut vm = SessionViewModel::new("session");
+        vm.apply_events([&steer, &success, &tool]);
+        let retry_start = notice(retry, retry, "compacting", "05:57:09.394");
+        for _ in 0..2 {
+            vm.apply_events([&start, &failed, &steer, &retry_start, &success, &tool]);
+            assert_eq!(
+                vm.turns
+                    .iter()
+                    .map(|t| t.event_id.as_str())
+                    .collect::<Vec<_>>(),
+                [first, "steer", "saved", "tool"]
+            );
+            assert_eq!(vm.turns[0].compaction.as_ref().unwrap().status, "failed");
+            assert_eq!(vm.turns[2].compaction.as_ref().unwrap().status, "completed");
+            assert_eq!(vm.tool_call("run", "read").unwrap().name, "Read");
+        }
+
+        // A truncated replay can start at the failure. A genuinely later
+        // failure must still appear below the successful checkpoint.
+        let mut vm = SessionViewModel::new("session");
+        let later = "compaction:threshold:run:12";
+        vm.apply_event(&success);
+        for id in [first, later] {
+            vm.apply_event(&notice(id, id, "failed", "05:58:39.006"));
+        }
+        assert_eq!(
+            vm.turns
+                .iter()
+                .map(|t| t.event_id.as_str())
+                .collect::<Vec<_>>(),
+            [first, "saved", later]
+        );
     }
 
     #[test]
