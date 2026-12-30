@@ -7,7 +7,7 @@ use image::{DynamicImage, ImageDecoder, Limits, codecs::png::PngDecoder};
 use std::{ffi::c_void, io::Cursor, sync::Arc};
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub generation: u64,
     pub id: u32,
@@ -24,9 +24,13 @@ pub struct Placement {
     pub sw: u32,
     pub sh: u32,
 }
+// Copy borrowed SDK bytes once under the terminal lock. Convert to GPUI's
+// pixel format once, only when a frame actually needs the image, after unlock.
+pub type Pixels =
+    std::sync::LazyLock<Arc<RenderImage>, Box<dyn FnOnce() -> Arc<RenderImage> + Send + Sync>>;
 pub struct Picture {
     pub placement: Placement,
-    pub image: Arc<RenderImage>,
+    pub image: Arc<Pixels>,
     pub width: u32,
     pub height: u32,
 }
@@ -88,22 +92,27 @@ unsafe extern "C" fn tuka_decode_png(
     }
     true
 }
-pub fn upload(w: u32, h: u32, bytes: &[u8]) -> Option<Arc<RenderImage>> {
+pub fn copy_pixels(w: u32, h: u32, bytes: &[u8]) -> Option<Arc<Pixels>> {
     if !valid(w, h) {
         return None;
     }
     let n = (w * h) as usize;
-    let mut pixels = match bytes.len() {
-        len if len == n * 4 => image::RgbaImage::from_raw(w, h, bytes.to_vec())?,
-        len if len == n * 3 => {
-            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, bytes.to_vec())?).into_rgba8()
-        }
-        _ => return None,
-    };
-    for p in pixels.pixels_mut() {
-        p.0.swap(0, 2)
+    if bytes.len() != n * 4 && bytes.len() != n * 3 {
+        return None;
     }
-    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+    let bytes = bytes.to_vec();
+    Some(Arc::new(Pixels::new(Box::new(move || {
+        // The dimensions and exact buffer length were validated above.
+        let mut pixels = if bytes.len() == n * 4 {
+            image::RgbaImage::from_raw(w, h, bytes).unwrap()
+        } else {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, bytes).unwrap()).into_rgba8()
+        };
+        for p in pixels.pixels_mut() {
+            p.0.swap(0, 2)
+        }
+        Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+    }))))
 }
 // Exercise the same screen erase, 4096-byte chunks and live caption ordering
 // in both the emulator tests and the offline desktop terminal replay.
@@ -171,13 +180,7 @@ mod tests {
             let pixels = p.image.as_bytes(0).unwrap();
             assert_eq!(pixels.len(), 640 * 320 * 4);
             assert_eq!(&pixels[..4], &[156, 20, 4, 255]);
-            let grid: String = e
-                .term
-                .snapshot()
-                .cells
-                .into_iter()
-                .map(|cell| cell.c)
-                .collect();
+            let grid: String = e.term.snapshot().cells().map(|cell| cell.c).collect();
             assert_eq!(
                 grid.split_whitespace().collect::<Vec<_>>(),
                 ["Pixel", "test", "640", "x", "320", "PNG"]
@@ -241,6 +244,6 @@ mod tests {
         }
         e.feed(b"\x1b_Gbroken\x18ok\x1b[?2004h");
         assert_eq!(e.epoch, 1);
-        assert_eq!(e.term.snapshot().cells.into_iter().next().unwrap().c, 'o');
+        assert_eq!(e.term.snapshot().cells().next().unwrap().c, 'o');
     }
 }

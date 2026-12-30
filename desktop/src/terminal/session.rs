@@ -10,7 +10,7 @@ use std::{
     io::{Read, Write},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
     },
     thread,
     time::{Duration, Instant},
@@ -102,6 +102,7 @@ pub struct Session {
     resized: tokio::sync::Notify,
     reconnect: tokio::sync::Notify,
     pub grid: Mutex<Option<Emulator>>,
+    views: AtomicUsize,
     state: Mutex<State>,
     writes: Sender<Batch>,
     rx: Mutex<Option<Receiver<Batch>>>,
@@ -137,6 +138,7 @@ impl Session {
             writes,
             rx: Mutex::new(Some(rx)),
             generation: AtomicU64::new(0),
+            views: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             pending_appearance: Mutex::new(None),
             watchers: Mutex::new(vec![]),
@@ -193,6 +195,22 @@ impl Session {
     }
     pub async fn wait_until_stopped(&self) {
         self.writes.closed().await;
+    }
+    pub fn attach_view(&self) {
+        self.views.fetch_add(1, AcqRel);
+    }
+    pub fn detach_view(&self) -> bool {
+        self.views.fetch_sub(1, AcqRel) == 1
+    }
+    // Always run off the UI thread. A new attachment may have won the race;
+    // check again under the mutex before discarding reconstructible data.
+    pub fn release_hidden_viewport(&self) {
+        let mut grid = self.grid.lock().unwrap();
+        if self.views.load(Acquire) == 0
+            && let Some(em) = grid.as_mut()
+        {
+            em.term.release_viewport();
+        }
     }
     pub fn subscribe(&self) -> Receiver<()> {
         let (tx, rx) = bounded(1);
@@ -376,8 +394,18 @@ impl Session {
             w.unpark()
         }
     }
-    pub fn mode(&self) -> Result<(TermMode, u64), Error> {
+    pub(crate) fn input_grid(&self) -> std::sync::MutexGuard<'_, Option<Emulator>> {
+        #[cfg(feature = "timeline-bench")]
+        let started = Instant::now();
         let guard = self.grid.lock().unwrap();
+        #[cfg(feature = "timeline-bench")]
+        crate::ui::chat_view::bench::INPUT_WAIT.with(|total| {
+            total.set(total.get() + started.elapsed());
+        });
+        guard
+    }
+    pub fn mode(&self) -> Result<(TermMode, u64), Error> {
+        let guard = self.input_grid();
         let e = guard.as_ref().ok_or("终端未就绪")?;
         Ok((e.term.mode(), e.epoch))
     }
@@ -405,6 +433,10 @@ impl Session {
             .as_ref()?
             .term
             .selection_to_string()
+    }
+    #[cfg(test)]
+    pub(crate) fn queued_inputs(&self) -> usize {
+        self.writes.len()
     }
     fn enqueue(&self, b: Batch) -> Result<(), Error> {
         if b.bytes.len() > 65548 {
@@ -434,7 +466,7 @@ impl Session {
         }
     }
     fn bottom(&self) {
-        if let Some(e) = self.grid.lock().unwrap().as_mut() {
+        if let Some(e) = self.input_grid().as_mut() {
             e.term.select(0, 0, 0);
             e.term.scroll_display(Scroll::Bottom)
         }
@@ -669,6 +701,20 @@ impl Session {
 
 #[cfg(feature = "timeline-bench")]
 impl Session {
+    pub fn fixture_images(&self) {
+        assert!(self.rx.lock().unwrap().is_some());
+        let png = super::graphics::test_frame();
+        for _ in 0..1000 {
+            for chunk in png.chunks(8192) {
+                self.parse(chunk);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    pub fn fixture_hidden_output(&self) {
+        assert!(self.rx.lock().unwrap().is_some());
+        self.parse(b"\x1b[2;1HHIDDEN-TAIL");
+    }
     pub fn fixture_burst(&self) {
         assert!(self.rx.lock().unwrap().is_some());
         self.parse(b"\x1b_Ga=d,d=I,i=49376,q=2;\x1b\\");
@@ -685,8 +731,7 @@ impl Session {
         assert_eq!(term.history_size(), 5000);
         assert!(
             term.snapshot()
-                .cells
-                .into_iter()
+                .cells()
                 .map(|c| c.c)
                 .collect::<String>()
                 .contains("END-OF-BURST")
@@ -813,13 +858,7 @@ fn wait_for_grid(s: &Session, marker: &str) -> String {
     let start = Instant::now();
     loop {
         if let Some(e) = s.grid.lock().unwrap().as_ref() {
-            let text = e
-                .term
-                .snapshot()
-                .cells
-                .into_iter()
-                .map(|c| c.c)
-                .collect::<String>();
+            let text = e.term.snapshot().cells().map(|c| c.c).collect::<String>();
             if text.contains(marker) {
                 return text;
             }
@@ -927,6 +966,45 @@ fn close_reaps_hup_ignoring_foreground_job() {
 
 #[test]
 #[ignore]
+fn terminal_idle_population() {
+    let dir = std::env::temp_dir().join(format!("tuka 终端 idle {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let mut manager = super::Manager::default();
+    let group = Group("fixture".into(), "idle".into());
+    let mut sessions = Vec::new();
+    for count in [1, 4, 16] {
+        while sessions.len() < count {
+            let session = manager.open(group.clone(), dir.clone()).unwrap();
+            session.resize(super::emulator::TEST_SIZE);
+            sessions.push(session);
+        }
+        for session in &sessions {
+            wait_for_grid(session, "READY");
+            session.release_hidden_viewport();
+        }
+        println!("terminal-idle: live={count}");
+        thread::sleep(Duration::from_secs(4));
+        assert!(sessions.iter().all(|s| s.status() == Status::Running));
+    }
+    for session in &sessions {
+        manager.close(session.id);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sessions.iter().any(|s| !s.finished_closing()) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    manager.reap();
+    assert!(manager.tabs.is_empty());
+    drop(sessions);
+    println!("terminal-idle: live=0");
+    thread::sleep(Duration::from_secs(2));
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore]
 fn terminal_native_stress() {
     let dir = std::env::temp_dir().join(format!("tuka 终端 stress {}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -934,7 +1012,7 @@ fn terminal_native_stress() {
     let mut manager = super::Manager::default();
     let group = Group("fixture".into(), "stress".into());
     let mut us = Vec::new();
-    for i in 0..30 {
+    for i in 0..100 {
         let s = manager.open(group.clone(), dir.clone()).unwrap();
         let rx = s.subscribe();
         s.resize(super::emulator::TEST_SIZE);
@@ -957,7 +1035,9 @@ fn terminal_native_stress() {
         let start = Instant::now();
         s.input(b"ping\r".to_vec());
         wait_for_grid(&s, "ACK");
-        us.push(start.elapsed().as_micros());
+        if i < 30 {
+            us.push(start.elapsed().as_micros());
+        }
         assert_eq!(rx.len(), 1);
         drop(rx);
         if i % 2 == 0 {
@@ -984,6 +1064,12 @@ fn terminal_native_stress() {
         us[14], us[28]
     );
     std::fs::remove_dir(dir).unwrap();
+    println!("terminal-lifecycle: sessions=100 remaining=0");
+    #[cfg(feature = "timeline-bench")]
+    {
+        terminal_snapshot_profile();
+        terminal_contention_profile();
+    }
 }
 
 #[test]
@@ -1098,4 +1184,123 @@ fn blocked_writer_exit_and_reopen() {
     }
     assert!(!marker.exists(), "close delivered an unfinished line");
     std::fs::remove_dir(dir).unwrap();
+}
+
+// Separately runnable without a display. Never substitute these timings for input-to-paint.
+#[cfg(feature = "timeline-bench")]
+#[test]
+#[ignore]
+fn terminal_snapshot_profile() {
+    use super::emulator::TEST_SIZE;
+    use std::hint::black_box;
+    for (cols, rows) in [(96, 20), (200, 60)] {
+        let mut e = Emulator::new(Size {
+            cols,
+            rows,
+            ..TEST_SIZE
+        });
+        e.feed(
+            b"\x1b[36mconsole output\x1b[0m\r\n"
+                .repeat(rows as usize - 1)
+                .as_slice(),
+        );
+        for case in ["edit", "cursor", "idle"] {
+            let mut times = Vec::with_capacity(1000);
+            let mut converted = 0;
+            for i in 0..1050 {
+                match case {
+                    "edit" => {
+                        e.feed(if i % 2 == 0 {
+                            b"\x1b[2;5HA"
+                        } else {
+                            b"\x1b[2;5HB"
+                        });
+                    }
+                    "cursor" => {
+                        e.feed(if i % 2 == 0 {
+                            b"\x1b[3;2H"
+                        } else {
+                            b"\x1b[3;3H"
+                        });
+                    }
+                    _ => (),
+                }
+                let start = Instant::now();
+                let screen = black_box(e.term.snapshot());
+                let elapsed = start.elapsed().as_nanos();
+                if i >= 50 {
+                    times.push(elapsed);
+                    converted += screen.converted;
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "terminal-profile: {cols}x{rows} {case} n={} ns={}/{}/{} converted={converted}",
+                times.len(),
+                times[499],
+                times[949],
+                times[989]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "timeline-bench")]
+#[test]
+#[ignore]
+fn terminal_contention_profile() {
+    // Same mutex as mode()/encode_key(), independent of GPUI scheduling.
+    let s = Session::new(
+        1,
+        Group("probe".into(), "/".into()),
+        LaunchTarget::Local { dir: "/".into() },
+    );
+    s.fixture();
+    let producer = s.clone();
+    let worker = thread::spawn(move || producer.fixture_images());
+    let mut waits = Vec::new();
+    while !worker.is_finished() {
+        let start = Instant::now();
+        let grid = s.grid.lock().unwrap();
+        waits.push(start.elapsed().as_micros());
+        std::hint::black_box(grid.as_ref().unwrap().term.mode());
+        drop(grid);
+        thread::sleep(Duration::from_micros(500));
+    }
+    worker.join().unwrap();
+    waits.sort_unstable();
+    let n = waits.len();
+    println!(
+        "terminal-contention: images=1000 n={n} wait_us={}/{}/{}",
+        waits[n / 2],
+        waits[95 * n / 100],
+        waits[99 * n / 100]
+    );
+}
+
+#[test]
+fn terminal_hidden_release_preserves_output_and_skips_reattached_views() {
+    let s = Session::new(
+        1,
+        Group("test".into(), "group".into()),
+        LaunchTarget::Local { dir: ".".into() },
+    );
+    *s.grid.lock().unwrap() = Some(Emulator::new(super::emulator::TEST_SIZE));
+    let snapshot = || s.grid.lock().unwrap().as_ref().unwrap().term.snapshot();
+    s.attach_view();
+    s.attach_view();
+    let frame = snapshot();
+    assert!(!s.detach_view());
+    assert!(s.detach_view());
+    s.attach_view();
+    s.release_hidden_viewport();
+    assert_eq!(snapshot().converted, 0);
+    assert!(s.detach_view());
+    s.release_hidden_viewport();
+    s.parse(b"tail");
+    s.attach_view();
+    let restored = snapshot();
+    assert_eq!(restored.converted, frame.converted);
+    assert_eq!(restored.rows[0][0].c, 't');
+    assert!(s.detach_view());
 }

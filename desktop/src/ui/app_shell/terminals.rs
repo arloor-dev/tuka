@@ -2143,15 +2143,25 @@ impl TukaApp {
             4 => {
                 self.paste_terminal(s.id, "echo ok\n".into(), true, w, cx);
                 self.replay_terminal_workspace("workspace-b", cx);
+                crate::ui::chat_view::bench::TERMINAL_RENDERS.set(0);
+                s.fixture_hidden_output();
                 assert!(!self.terminal.drafts.contains_key(&self.draft_key(&group)));
             }
             5 => {
+                let hidden = crate::ui::chat_view::bench::TERMINAL_RENDERS.get();
+                assert_eq!(hidden, 0, "unmounted grid refreshed");
+                println!("terminal-hidden: renders={hidden}");
                 assert!(s.take_fixture_input().is_none());
                 assert!(self.terminal.view.is_none());
                 assert!(self.right_wb.active_terminal_tab_id().is_none());
                 self.replay_terminal_workspace("workspace-a", cx);
             }
             6 => {
+                assert!(
+                    self.replay_terminal_view()
+                        .read(cx)
+                        .frame_contains("HIDDEN-TAIL")
+                );
                 assert!(self.right_wb.workbench_open && self.inspector_visible);
                 assert_eq!(self.right_wb.active_terminal_tab_id(), Some(s.id));
                 assert_eq!(m.borrow().tabs.len(), 1);
@@ -2172,6 +2182,11 @@ impl TukaApp {
                 assert!(s.take_fixture_input().is_none())
             }
             8 => {
+                assert!(
+                    self.replay_terminal_view()
+                        .read(cx)
+                        .frame_contains("END-OF-BURST")
+                );
                 assert!(self.terminal.drafts.is_empty());
                 let turn = self.current_vm.turns.last_mut().unwrap();
                 turn.tool_calls

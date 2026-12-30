@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import metrics
-from suites import EnvironmentMismatch, plan, replay_env, validate
+from suites import EnvironmentMismatch, plan, replay_env, terminal_profiles, validate
 
 cli = runpy.run_path(str(HERE.parent / 'test-desktop.py'))
 parse = cli['parse']
@@ -130,9 +130,14 @@ class Replay(unittest.TestCase):
         self.assertEqual(['terminal'], plan(parse(['regression', '--suite', 'terminal']), 'windows'))
         env = replay_env('terminal')
         self.assertEqual(('S6', '1', 'terminal'), tuple(env['TUKA_BENCH_' + k] for k in ('SCENE', 'WORKSPACE', 'VERIFY')))
-        marker = 'PASS: terminal, focus, workspace, staging, quote, cleanup'
+        marker = ('PASS: terminal, focus, workspace, staging, quote, cleanup\n'
+                  'terminal-hidden: renders=0\nterminal-paint: n=11 ns=10/20/23\n'
+                  'terminal-runs: rebuilt=211\nterminal-ui: images=1000 n=150 wait_us=2/45/200')
         counts = '\nterminal: 100000 lines in 232ms, grid renders=11, workspace renders=9, timeline renders=0'
         validate('terminal', 0, marker + counts)
+        for bad in ('renders=0', 'n=11', '10/20/23', 'rebuilt=211', 'images=1000'):
+            with self.assertRaises(AssertionError):
+                validate('terminal', 0, marker.replace(bad, '') + counts)
         with self.assertRaises(AssertionError):
             validate('terminal', 0, marker + counts, macos=True)
         validate('terminal', 0, marker + counts + '\nPASS: terminal AX grid, panel and controls', macos=True)
@@ -143,12 +148,29 @@ class Replay(unittest.TestCase):
         with self.assertRaises(AssertionError):
             validate('terminal', 0, 'PASS: wheel, stream anchor, scrollbar, jump')
 
+    def test_terminal_profiles(self):
+        lines = ['terminal-lifecycle: sessions=100 remaining=0',
+                 'terminal-contention: images=1000 n=1500 wait_us=0/200/3000']
+        for cols, rows in [(96, 20), (200, 60)]:
+            for case in ('edit', 'cursor', 'idle'):
+                lines.append(f'terminal-profile: {cols}x{rows} {case} n=1000 ns=1/2/3 '
+                             f'converted={cols * 1000 if case == "edit" else 0}')
+        text = '\n'.join(lines)
+        self.assertEqual(6, len(terminal_profiles(text)['snapshot_ns']))
+        for bad in [text.replace(line, '') for line in lines] + [
+                text.replace('1/2/3', '3/2/1'), text.replace('n=1000', 'n=999'),
+                text.replace('200000', '12000000'), text.replace('converted=0', 'converted=200')]:
+            with self.assertRaises(AssertionError):
+                terminal_profiles(bad)
+
     def test_real_pty_needs_every_stage(self):
         for case, stages in [('pty-input', 'routing preview keys paste quote clipboard quote-limits '
                               'divider-true divider-false sources replaced groups cmd-w closed'),
                              ('pty-window', 'restored cancelled reaped pty-window'),
                              ('pty-tray', 'restored cancelled reaped pty-tray')]:
             log = '\n'.join('PASS: PTY ' + s for s in stages.split())
+            if case == 'pty-input':
+                log += '\nterminal-input-paint: n=200 us=1000/2000/3000'
             validate(case, 0, log)
             for bad in [log.replace(line, '') for line in log.splitlines()] + [
                     log + '\nterminal shutdown deadline exceeded']:

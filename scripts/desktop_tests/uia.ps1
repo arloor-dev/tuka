@@ -6,32 +6,6 @@ Add-Type -AssemblyName UIAutomationTypes
 $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $owner = New-Object System.Windows.Automation.PropertyCondition($element::ProcessIdProperty, $TestProcess)
-if ($Terminal) {
-    # Inspect only the single isolated S6 process, never an existing user's Tuka window.
-    for ($i = 0; $i -lt 32; $i++) {
-        $windows = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)
-        if ($windows.Count -eq 1) {
-            $missing = @()
-            foreach ($name in @('grid', 'panel', 'paste')) {
-                $byId = New-Object System.Windows.Automation.PropertyCondition($element::AutomationIdProperty, "tuka.terminal.$name")
-                $node = $windows[0].FindFirst($scope, $byId)
-                if (!$node) { $missing += $name }
-                elseif ($name -eq 'grid' -and !$node.Current.HasKeyboardFocus) {
-                    $missing += 'grid focus'
-                }
-            }
-            if ($missing.Count -eq 0) {
-                Write-Output 'PASS: terminal UIA grid focus, panel and controls'
-                exit 0
-            }
-        }
-        Start-Sleep -Milliseconds 125
-    }
-    throw "Terminal fixture UIA verification failed: $missing"
-}
-# Both driver windows contain the same controls. UIA enumeration order does
-# not identify the foreground window, and SetFocus on an inactive AccessKit
-# tree cannot verify keyboard focus.
 Add-Type -Namespace TukaTest -Name Desktop -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern System.IntPtr GetForegroundWindow();
@@ -46,6 +20,42 @@ public static bool ActivateFixture(int handle, int process) {
         pid == process && SetForegroundWindow(hwnd);
 }
 '@
+if ($Terminal) {
+    $activation = 'not requested'
+    # Inspect only the single isolated S6 process, never an existing user's Tuka window.
+    for ($i = 0; $i -lt 32; $i++) {
+        $windows = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)
+        if ($windows.Count -eq 1) {
+            $handle = $windows[0].Current.NativeWindowHandle
+            if (!$handle -or [TukaTest.Desktop]::GetForegroundWindow().ToInt64() -ne $handle) {
+                if ($handle -and $activation -eq 'not requested') {
+                    $activation = [TukaTest.Desktop]::ActivateFixture($handle, $TestProcess).ToString()
+                }
+                $missing = "foreground (activation: $activation)"
+                Start-Sleep -Milliseconds 125
+                continue
+            }
+            $missing = @()
+            foreach ($name in @('grid', 'panel', 'paste')) {
+                $byId = New-Object System.Windows.Automation.PropertyCondition($element::AutomationIdProperty, "tuka.terminal.$name")
+                $node = $windows[0].FindFirst($scope, $byId)
+                if (!$node) { $missing += $name }
+                elseif ($name -eq 'grid' -and !$node.Current.HasKeyboardFocus) {
+                    $missing += 'grid focus'
+                }
+            }
+            if ($missing.Count -eq 0 -and [TukaTest.Desktop]::GetForegroundWindow().ToInt64() -eq $handle) {
+                Write-Output 'PASS: terminal UIA grid focus, panel and controls'
+                exit 0
+            }
+        }
+        Start-Sleep -Milliseconds 125
+    }
+    throw "Terminal fixture UIA verification failed: $missing"
+}
+# Both driver windows contain the same controls. UIA enumeration order does
+# not identify the foreground window, and SetFocus on an inactive AccessKit
+# tree cannot verify keyboard focus.
 $buttons = New-Object System.Windows.Automation.PropertyCondition($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
 $radio = New-Object System.Windows.Automation.PropertyCondition($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
 $activation = 'not requested'

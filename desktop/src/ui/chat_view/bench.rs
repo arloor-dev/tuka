@@ -34,7 +34,10 @@ thread_local! {
     pub static BLOCKS:Cell<usize>=const{Cell::new(0)};
     pub static PLAN_BUILDS: Cell<usize> = const { Cell::new(0) };
     pub static PLANNED_ROWS: Cell<usize> = const { Cell::new(0) };
+    pub static TERMINAL_PAINT_NS: std::cell::RefCell<Option<Vec<u128>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static INPUT_WAIT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     pub static TERMINAL_RENDERS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static TERMINAL_RUNS: Cell<usize> = const { Cell::new(0) };
     pub static WORKSPACE_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub static TIMELINE_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub static INVALIDATED:Cell<usize>=const{Cell::new(0)};
@@ -2020,6 +2023,42 @@ async fn drive(
                                 app.replay_terminal_view().read(cx).session.clone()
                             })
                             .unwrap();
+                        if std::env::var_os("TUKA_BENCH_TERMINAL_IMAGES").is_some() {
+                            use futures_util::FutureExt as _;
+                            cx.update(|w, cx| {
+                                let app = view.read(cx).workspace.as_ref().unwrap().read(cx);
+                                let focus = app.replay_terminal_view().read(cx).focus.clone();
+                                focus.focus(w, cx);
+                            })
+                            .unwrap();
+                            executor.timer(Duration::from_millis(100)).await;
+                            let producer = session.clone();
+                            let mut images =
+                                executor.spawn(async move { producer.fixture_images() });
+                            let mut waits = Vec::new();
+                            let key = gpui::Keystroke::parse("ctrl-g").unwrap();
+                            while (&mut images).now_or_never().is_none() {
+                                executor.timer(Duration::from_millis(2)).await;
+                                cx.update(|w, cx| {
+                                    INPUT_WAIT.set(Duration::ZERO);
+                                    w.dispatch_keystroke(key.clone(), cx);
+                                    waits.push(INPUT_WAIT.get().as_micros());
+                                    assert_eq!(session.take_fixture_input(), Some(vec![7]));
+                                })
+                                .unwrap();
+                            }
+                            waits.sort_unstable();
+                            let n = waits.len();
+                            assert!(n > 0);
+                            println!(
+                                "terminal-ui: images=1000 n={n} wait_us={}/{}/{}",
+                                waits[n / 2],
+                                waits[n * 95 / 100],
+                                waits[n * 99 / 100]
+                            );
+                        }
+                        TERMINAL_PAINT_NS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+                        TERMINAL_RUNS.set(0);
                         TERMINAL_RENDERS.set(0);
                         TIMELINE_RENDERS.set(0);
                         WORKSPACE_RENDERS.set(0);
@@ -2027,7 +2066,19 @@ async fn drive(
                         executor.spawn(async move { session.fixture_burst() }).await;
                         let elapsed = start.elapsed();
                         executor.timer(Duration::from_millis(150)).await;
+                        let mut samples =
+                            TERMINAL_PAINT_NS.with(|s| s.borrow_mut().take().unwrap());
+                        samples.sort_unstable();
+                        let n = samples.len();
+                        assert!(n > 0, "terminal never painted");
+                        println!(
+                            "terminal-paint: n={n} ns={}/{}/{}",
+                            samples[n / 2],
+                            samples[n * 95 / 100],
+                            samples[n * 99 / 100]
+                        );
                         let frames = TERMINAL_RENDERS.get();
+                        println!("terminal-runs: rebuilt={}", TERMINAL_RUNS.get());
                         println!(
                             "terminal: 100000 lines in {elapsed:?}, grid renders={frames}, workspace renders={}, timeline renders={}",
                             WORKSPACE_RENDERS.get(),

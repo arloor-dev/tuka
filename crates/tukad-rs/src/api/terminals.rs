@@ -97,7 +97,10 @@ async fn create(State(h): App, data: Bytes) -> Reply<(StatusCode, Json<Value>)> 
         return Err(Error::Denied.into());
     }
     let mgr = h.terminals.clone();
-    let info = tokio::task::spawn_blocking(move || mgr.create(&cwd, size))
+    // A dropped request cannot abort an already running spawn_blocking job.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    let _guard = cancelled.clone().drop_guard();
+    let info = tokio::task::spawn_blocking(move || mgr.create(&cwd, size, cancelled))
         .await
         .map_err(|_| Error::Transport)?
         .map_err(|e| match e {

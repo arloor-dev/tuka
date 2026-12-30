@@ -40,6 +40,18 @@ python3 scripts/test-desktop.py regression --platform macos --local-macmini --su
 
 `terminal-pty` 是 macOS 候选版显式选跑项，不改变默认回归或 `full`。`pty-input` 在离线工作台用 GPUI 事件和固定原始字节记录器检查真实 PTY；`pty-window`、`pty-tray` 分别从有窗口和零窗口状态退出。夹具使用临时 HOME、独立数据目录和状态栏项，覆盖测试剪贴板，不加载用户 Shell 配置。多行粘贴和退出确认结果受控注入，不代替原生弹窗、托盘菜单、系统拼音候选窗和人工视觉检查。`terminal` 的双渲染器模拟回放、终端 AX、独立 `accessibility` 的全局 AX 分开判定；后者可单独指定基线。以上均不测终端长稳或端到端显示延迟。
 
+### 终端专项的计量边界
+
+以下数据保留在 `results/` 下对应的日志和 `report.json` 中，各项分位数均按 P50/P95/P99 的顺序输出：
+
+- `terminal-native`：100 次真实 PTY 创建/关闭，前 30 次沿用原来的网格应答统计。`terminal-profile` 在 96×20 和 200×60 下分别预热 50 次，再取 1000 次快照，报告纳秒和转换格数总和。固定光标单行更新平均只允许转换 1–2 行，无变化必须为 0 格。`terminal-contention` 是工作线程模拟竞争，不是 UI 等锁。
+- `terminal-virtual`、`terminal-legacy`：`terminal-hidden` 验证切走工作区后输出未驱动网格刷新，返回后检查最新标记。`TUKA_BENCH_TERMINAL_IMAGES=1` 注入 1000 次固定 PNG 替换；`terminal-ui` 统计每次 GPUI 按键派发期间读取模式、编码、回底的累计等锁微秒数，另核对实际入队字节。之后独立统计 10 万行彩色输出的耗时、网格/工作台/时间线渲染数、重建的文本段总数和 canvas 绘制纳秒数；不是逐张图片都要绘制。
+- `pty-input`：200 个 `Ctrl+G` 逐个等唯一 ACK，原始模式禁止本地回显。`terminal-input-paint` 从 GPUI 派发到应答对应的 canvas 绘制完成，单位微秒。失焦、不可见或标记缺失不计成功。没有测操作系统接收按键前的时间，也没有测 GPU 提交后的物理上屏。
+- 独立运行 Release 测试二进制的 `terminal_idle_population --ignored --nocapture`，按 `terminal-idle` 标记分别采样 1/4/16 个无订阅的静置 PTY 及全部关闭后的进程。macOS 可按测试 PID 采集 `proc_pid_rusage` 的 CPU、`ri_interrupt_wkups` 增量及 `proc_pidinfo` 的线程数和 fd 数；不把 footprint 当作 GPU 或 Dirty 内存。
+- 远程专项不纳入默认离线回放。仅在隔离 Unix 测试机上使用临时 HOME、绝对路径 `TUKA_DAEMON_BIN` 和配套的 Release 测试二进制，分别执行 `real_remote_terminal_round_trip --nocapture` 和 `real_remote_terminal_latency --ignored --nocapture`。后者经回环代理对两个方向的每次读取各注入半程延迟，设定 RTT 为 0/80/150 ms，记录 8 个独立提交的队列采样峰值、各自入队到确认及到网格回显的微秒数，并检查顺序和重复。它不是公网、普通按键合批或物理上屏测量。未提供守护进程时普通往返用例会跳过，不能算通过。
+
+`terminal` 只测候选版。专项 A/B 应单独保存只有仪表的旧版本及候选版，先做 A/A，再在同一台机器、相同显示和辅助功能条件下交替运行至少 5 对；记录每轮和中位数。缺少探针的数据不可比较，不补零。不要混入失焦样本，也不要把 `performance --baseline` 的通用工作台结果当成终端专项结果。
+
 ## 环境与隔离
 
 1. 控制端需要 Python 3.9+、Git 和可免交互连接指定测试机的 OpenSSH（含 SCP）。远端需有 `tar`、原生 Rust/Cargo、平台编译工具链和已缓存的依赖。在测试机可信的 `desktop/` 目录预先执行 `cargo fetch --locked`，基线也必须可离线构建。脚本不自动安装软件、改系统设置、切 Git 分支或发布构建。
@@ -69,7 +81,7 @@ python3 scripts/test-desktop.py regression --platform macos --local-macmini --su
 | `quote` / `stream` | S6 工作台：引用、草稿、焦点、撤销；离屏追加、历史锚点、尾部跟随。 |
 | `workspace` | S6 滚动、滚动条、跳转、输入框、缩放、会话，必须同时验证 `follow=true` 和 `follow=false`。 |
 | `logs` | S6 离线打开前台命令，向长命令、标准输出和标准错误派发滚动事件，再切换到短命令与单行标准错误。检查三块内容随窗口高度和内容长度调整且无外层滚动、上下边界不带动其他卡片、连续触控板手势无点击切换日志、日志跟随暂停与恢复，以及鼠标滚轮滚动。前台和后台命令共用日志视图。 |
-| `terminal` | 仅候选版。S6 工作台的 `TUKA_BENCH_VERIFY=terminal` 分别覆盖 virtual 和 legacy，校验预览、目标切换拒绝、焦点与控制键、引用、粘入字节和清理。macOS 另断言面板、网格与按钮 AX 节点，Windows 在夹具 PID 下通过 UIA 检查网格焦点和控件。回放还向可见模拟器注入分批彩色输出，记录三层实际渲染计数。Release `terminal_native_stress` 用固定测试子进程运行 30 轮，首轮额外输出 10 万行；统计为程序应答进入网格的轮询耗时，不是输入到屏幕延迟。见[本机终端](native-terminal.md)。 |
+| `terminal` | 仅候选版。S6 工作台的 `TUKA_BENCH_VERIFY=terminal` 分别覆盖 virtual 和 legacy，校验预览、目标切换拒绝、焦点与控制键、引用、粘入字节和清理。macOS 另断言面板、网格与按钮 AX 节点，Windows 在夹具 PID 下通过 UIA 检查前台、网格焦点和控件。另跑 Release `terminal_native_stress`、隐藏输出、图片和 10 万行彩色输出，见上方专项计量边界与[本机终端](native-terminal.md)。 |
 | `gallery` | Debug 合成小图开关、翻页、关闭 30 次，在 0/5/15/30 次及静置后抓取进程内存。不是大图下载或解码压力测试。 |
 | `accessibility` | macOS 验证 S6 Release 工作台自身 AX 树、挂载节点和三类复制回调。Windows 从夹具 PID 的两个窗口中定位实际前台窗口，用 UIA 聚焦“提问”，确认键盘焦点后执行 Invoke，验证 Alpha、Beta 两个选项。 |
 | `isolation` | 三次在独立临时目录预置同 PID 的 `tuka-replay-<PID>/settings.json`，验证工作台通过、标记未被改写且未创建额外回放目录。 |

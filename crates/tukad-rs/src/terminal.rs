@@ -5,6 +5,7 @@ mod ring;
 mod stream;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
@@ -28,11 +29,31 @@ const GRACE: Duration = Duration::from_millis(700);
 #[derive(Default)]
 struct Pool {
     enabled: bool,
+    epoch: u64,
+    starting: HashMap<String, CancellationToken>,
     live: HashMap<String, Arc<Terminal>>,
     exited: VecDeque<(Instant, usize, Arc<Terminal>)>,
 }
 pub struct Manager {
     pool: Mutex<Pool>,
+}
+// Counts against MAX_LIVE until atomically published or completely rolled back.
+struct Opening {
+    owner: Arc<Manager>,
+    id: String,
+    epoch: u64,
+    published: bool,
+}
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let done = self.owner.pool.lock().unwrap().starting.remove(&self.id);
+        if let Some(done) = done {
+            done.cancel();
+        }
+    }
 }
 struct State {
     process: Option<Process>,
@@ -47,7 +68,7 @@ struct State {
 }
 struct Writer {
     pipe: Box<dyn Write + Send>,
-    last: Option<(u64, u64)>,
+    last: Option<(u64, u64, [u8; 32])>,
 }
 pub struct Terminal {
     id: String,
@@ -107,26 +128,55 @@ impl Manager {
         }
         None
     }
-    pub fn create(self: &Arc<Self>, cwd: &Path, size: PtySize) -> Result<Value> {
+    fn reserve(self: &Arc<Self>) -> Result<Opening> {
         let mut pool = self.pool.lock().map_err(|_| Error::Storage)?;
         if !pool.enabled {
             return Err(Error::Denied);
         }
-        if pool.live.len() >= MAX_LIVE {
+        if pool.live.len() + pool.starting.len() >= MAX_LIVE {
             return Err(Error::RateLimit(None));
         }
+        let id = Uuid::new_v4().to_string();
+        pool.starting.insert(id.clone(), CancellationToken::new());
+        Ok(Opening {
+            owner: self.clone(),
+            id,
+            epoch: pool.epoch,
+            published: false,
+        })
+    }
+    pub fn create(
+        self: &Arc<Self>,
+        cwd: &Path,
+        size: PtySize,
+        cancelled: CancellationToken,
+    ) -> Result<Value> {
+        let opening = self.reserve()?;
         if cwd.canonicalize().as_deref().ok() != Some(cwd) {
             return Err(Error::Input);
         }
-        let (
-            Pipes {
-                process,
-                mut reader,
-                writer,
-            },
-            shell,
-        ) = process::spawn(cwd, size)?;
-        let id = Uuid::new_v4().to_string();
+        if cancelled.is_cancelled() || self.pool.lock().unwrap().epoch != opening.epoch {
+            return Err(Error::Denied);
+        }
+        let (pipes, shell) = process::spawn(cwd, size)?;
+        opening.publish(cwd, size, pipes, shell, cancelled)
+    }
+}
+impl Opening {
+    fn publish(
+        mut self,
+        cwd: &Path,
+        size: PtySize,
+        pipes: Pipes,
+        shell: String,
+        cancelled: CancellationToken,
+    ) -> Result<Value> {
+        let Pipes {
+            process,
+            mut reader,
+            writer,
+        } = pipes;
+        let id = &self.id;
         let platform = match std::env::consts::OS {
             "macos" => "darwin",
             p => p,
@@ -134,7 +184,7 @@ impl Manager {
         let info = json!({"id":id,"status":"running","shell":shell,"cwd":cwd,"busy":false,"platform":platform,"cols":size.cols,
             "rows":size.rows,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos,true)});
         let t = Arc::new(Terminal {
-            id: id.clone(),
+            id: self.id.clone(),
             state: Mutex::new(State {
                 process: Some(process),
                 info: info.clone(),
@@ -153,7 +203,7 @@ impl Manager {
             wake: watch::channel(()).0,
             done: CancellationToken::new(),
         });
-        pool.live.insert(id, t.clone());
+        // Drain even rejected starts: closing ConPTY can wait for the reader.
         let dest = t.clone();
         let read = tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 32 << 10];
@@ -176,9 +226,25 @@ impl Manager {
                 }
             }
         });
-        tokio::spawn(t.run(Arc::downgrade(self), read));
+        let mut pool = self.owner.pool.lock().unwrap();
+        if pool.epoch != self.epoch || !pool.enabled || cancelled.is_cancelled() {
+            drop(pool);
+            t.stop("closed", true);
+            tokio::spawn(async move {
+                t.run(Weak::new(), read).await;
+                drop(self);
+            });
+            return Err(Error::Denied);
+        }
+        pool.starting.remove(id);
+        pool.live.insert(id.clone(), t.clone());
+        self.published = true;
+        drop(pool);
+        tokio::spawn(t.run(Arc::downgrade(&self.owner), read));
         Ok(info)
     }
+}
+impl Manager {
     fn completed(self: &Arc<Self>, term: &Arc<Terminal>, reason: &str, cost: usize) {
         let mut pool = self.pool.lock().unwrap();
         pool.live.remove(&term.id);
@@ -207,6 +273,7 @@ impl Manager {
     pub fn disable(&self) {
         let mut pool = self.pool.lock().unwrap();
         pool.enabled = false;
+        pool.epoch += 1;
         pool.exited.clear();
         for t in pool.live.values() {
             t.stop("daemon_shutdown", false)
@@ -214,14 +281,13 @@ impl Manager {
     }
     pub async fn shutdown(&self) {
         self.disable();
-        let live = self
-            .pool
-            .lock()
-            .unwrap()
-            .live
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let (live, pending) = {
+            let pool = self.pool.lock().unwrap();
+            (
+                pool.live.values().cloned().collect::<Vec<_>>(),
+                pool.starting.values().cloned().collect::<Vec<_>>(),
+            )
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
         for t in &live {
             if tokio::time::timeout_at(deadline, t.done.cancelled())
@@ -229,6 +295,14 @@ impl Manager {
                 .is_err()
             {
                 t.stop("daemon_shutdown", true)
+            }
+        }
+        for done in pending {
+            if tokio::time::timeout_at(deadline, done.cancelled())
+                .await
+                .is_err()
+            {
+                break; // Late spawns still fail the epoch check and self-reap.
             }
         }
     }
@@ -353,11 +427,16 @@ impl Terminal {
                 return Err(InputError::Generation);
             }
         }
-        if let (Some(n), Some((g, last))) = (seq, writer.last)
+        let stamp = seq.map(|n| (generation, n, <[u8; 32]>::from(Sha256::digest(&data))));
+        if let (Some(n), Some((g, last, _))) = (seq, writer.last)
             && g == generation
         {
             if n == last {
-                return Ok(());
+                return if stamp == writer.last {
+                    Ok(())
+                } else {
+                    Err(InputError::Sequence)
+                };
             }
             if last.checked_add(1) != Some(n) {
                 return Err(InputError::Sequence);
@@ -375,8 +454,8 @@ impl Terminal {
                     terminal.close(true);
                     return Err(e);
                 }
-                if let Some(n) = seq {
-                    writer.last = Some((generation, n))
+                if stamp.is_some() {
+                    writer.last = stamp
                 }
                 Ok::<_, std::io::Error>(())
             });
@@ -394,5 +473,130 @@ impl Terminal {
         })
         .await
         .map_err(|_| InputError::Closed)?
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    const SIZE: PtySize = PtySize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+
+    fn start(slot: Opening, cancel: CancellationToken) -> Result<Value> {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let pipes = Process::spawn(&dir, Path::new("/bin/cat"), &[], SIZE).unwrap();
+        slot.publish(&dir, SIZE, pipes, "cat".into(), cancel)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_openings_overlap_and_reap_stale_starts() {
+        let manager = Manager::new(true);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let m = manager.clone();
+        let slow = tokio::task::spawn_blocking(move || {
+            let slot = m.reserve().unwrap();
+            let dir = std::env::temp_dir().canonicalize().unwrap();
+            let pipes = Process::spawn(&dir, Path::new("/bin/cat"), &[], SIZE).unwrap();
+            ready.send(slot.id.clone()).unwrap();
+            paused.blocking_recv().unwrap();
+            slot.publish(&dir, SIZE, pipes, "cat".into(), CancellationToken::new())
+        });
+        let slow_id = wait.await.unwrap();
+        let m = manager.clone();
+        let fast = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                start(m.reserve().unwrap(), CancellationToken::new()).unwrap()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let id = fast["id"].as_str().unwrap();
+        assert_ne!(slow_id, id);
+        assert_eq!(manager.list().len(), 1);
+        let t = manager.get(id, false).unwrap();
+        t.resize(SIZE).unwrap();
+        let slots: Vec<_> = (2..MAX_LIVE).map(|_| manager.reserve().unwrap()).collect();
+        assert!(matches!(manager.reserve(), Err(Error::RateLimit(_))));
+        drop(slots);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            start(manager.reserve().unwrap(), cancel),
+            Err(Error::Denied)
+        ));
+        manager.disable();
+        manager.enable();
+        resume.send(()).unwrap();
+        assert!(matches!(slow.await.unwrap(), Err(Error::Denied)));
+        assert!(manager.get(&slow_id, true).is_none());
+        manager.shutdown().await;
+        assert!(manager.pool.lock().unwrap().starting.is_empty());
+        assert!(manager.list().is_empty());
+        assert!(t.done.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn terminal_shutdown_waits_for_unpublished_openings() {
+        let m = Manager::new(true);
+        assert!(matches!(
+            m.create(Path::new(""), SIZE, CancellationToken::new()),
+            Err(Error::Input)
+        ));
+        assert!(m.pool.lock().unwrap().starting.is_empty());
+        let slot = m.reserve().unwrap();
+        let shutdown = m.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(!m.enabled());
+        assert!(matches!(m.reserve(), Err(Error::Denied)));
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_input_retries_match_exact_bytes() {
+        let m = Manager::new(true);
+        let info = start(m.reserve().unwrap(), CancellationToken::new()).unwrap();
+        let t = m.get(info["id"].as_str().unwrap(), false).unwrap();
+        let mut stream = t.attach(0).unwrap();
+        let send = |data: &str, n| t.input(data.as_bytes().to_vec(), n, 0);
+        send("first\n", Some(7)).await.unwrap();
+        send("first\n", Some(7)).await.unwrap();
+        assert_eq!(send("other\n", Some(7)).await, Err(InputError::Sequence));
+        assert_eq!(send("gap\n", Some(9)).await, Err(InputError::Sequence));
+        send("legacy\n", None).await.unwrap();
+        send("last\n", Some(8)).await.unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut out = Vec::new();
+            loop {
+                let frame = stream.next().await.unwrap();
+                if frame.0 == 1 {
+                    out.extend(frame.2);
+                }
+                // PTY line discipline echoes each line once and cat repeats it.
+                let text = String::from_utf8_lossy(&out);
+                if text.matches("last").count() == 2 {
+                    break text.into_owned();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(text.matches("first").count(), 2);
+        assert_eq!(text.matches("legacy").count(), 2);
+        assert!(!text.contains("other"));
+        t.state.lock().unwrap().generation = 1;
+        assert_eq!(send("old", Some(9)).await, Err(InputError::Generation));
+        t.input(b"new\n".to_vec(), Some(19), 1).await.unwrap();
+        m.shutdown().await;
     }
 }

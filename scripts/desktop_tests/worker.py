@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 
-from suites import EnvironmentMismatch, PTY_CASES, SCENES, replay_env, validate
+from suites import EnvironmentMismatch, PTY_CASES, SCENES, replay_env, terminal_profiles, validate
 import metrics
 from mac_replay import MacReplay
 
@@ -81,6 +81,7 @@ def cargo(name, *args, version='candidate', dest=None, test_args=()):
             if not match or not re.search(r'terminal: 100000 lines .+, history=5000', text):
                 raise AssertionError('missing native stress evidence')
             summary.update(grid_p50_us=int(match[1]), grid_p95_us=int(match[2]))
+            summary.update(terminal_profiles(text))
         if not WIN and name in ('default', 'timeline', 'minimal'):
             for test in ('native_round_trip', 'profile_free_platform_shell', 'macos_system_tui_and_repl',
                          'close_reaps_hup_ignoring_foreground_job', 'paste_bytes',
@@ -119,6 +120,8 @@ def replay(binary, case, name, renderer=None):
             env['TUKA_RUN_HANDOFF'] = str(handoff)
         if renderer:
             env['TUKA_TIMELINE_RENDERER'] = renderer
+        if case == 'terminal':
+            env['TUKA_BENCH_TERMINAL_IMAGES'] = '1'
         if case == 'terminal' and not WIN:
             env['TUKA_BENCH_AX'] = '1'
         if case in PTY_CASES:
@@ -133,7 +136,7 @@ def replay(binary, case, name, renderer=None):
                 stale.mkdir()
                 marker = stale / 'settings.json'
                 marker.write_bytes(b'test marker')
-            if case == 'ax' or (case == 'terminal' and not WIN):
+            if case == 'ax' or (case in ('terminal', 'pty-input') and not WIN):
                 subprocess.run([ROOT / 'activate', str(proc.pid)], timeout=4, check=True)
             if WIN and case == 'terminal':
                 try:
@@ -178,7 +181,9 @@ def replay(binary, case, name, renderer=None):
         if case == 'isolation' and (marker.read_bytes() != b'test marker' or
                                     list(tmp.glob('tuka-replay-*')) != [stale]):
             raise AssertionError('replay touched isolated preferences')
-        return [line for line in text.splitlines() if line.startswith('PASS:')]
+        return [line for line in text.splitlines() if line.startswith(
+            ('PASS:', 'terminal-input-paint:', 'terminal-hidden:', 'terminal-paint:',
+             'terminal-ui:', 'terminal-runs:', 'terminal:'))]
 
 
 def powershell(script, pid, *flags):
@@ -339,7 +344,7 @@ def exercise():
         run_case('terminal-native', cargo, 'terminal-native', 'test', '--release',
                  '--features', 'timeline-bench', 'terminal_native_stress',
                  test_args=('--', '--ignored', '--nocapture'))
-    if not WIN and {'ax', 'terminal'}.intersection(cases):
+    if not WIN and {'ax', 'terminal', 'terminal-pty'}.intersection(cases):
         command(['swiftc', HERE / 'activate.swift', '-o', ROOT / 'activate'], 'activate', 120)
     if (probes or cases == ['ax']) and config['baseline']:
         run_case('build-baseline', cargo, 'build-baseline', 'build', '--release', '--features',

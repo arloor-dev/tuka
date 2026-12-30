@@ -2,9 +2,8 @@
 //! pixels are copied before another call can invalidate them.
 use super::{
     Size,
-    graphics::{Picture, Placement},
+    graphics::{Picture, Pixels, Placement},
 };
-use gpui::RenderImage;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -42,7 +41,15 @@ unsafe extern "C" {
     fn vt_title(v: Handle, p: *mut *const u8) -> usize;
     fn vt_scrollbar(v: Handle, total: *mut u64, offset: *mut u64);
     fn vt_scroll(v: Handle, row: usize);
-    fn vt_snapshot(v: Handle, cells: *mut RawCell, n: usize, cursor: *mut u16) -> bool;
+    fn vt_snapshot(
+        v: Handle,
+        cells: *mut RawCell,
+        n: usize,
+        cursor: *mut u16,
+        dirty: *mut u8,
+        rows: usize,
+        full: bool,
+    ) -> bool;
     fn vt_images(v: Handle) -> bool;
     fn vt_next_image(v: Handle, p: *mut Placement) -> bool;
     fn vt_pixels(v: Handle, id: u32, w: *mut u32, h: *mut u32, p: *mut *const u8) -> usize;
@@ -97,6 +104,7 @@ pub enum Scroll {
     PageUp,
     PageDown,
 }
+#[derive(Debug, PartialEq, Eq)]
 pub struct Cell {
     pub c: char,
     pub fg: Option<u32>,
@@ -142,15 +150,31 @@ impl From<&RawCell> for Cell {
     }
 }
 pub struct Screen {
-    pub cells: Vec<Cell>,
+    pub rows: Vec<Arc<[Cell]>>,
+    #[cfg(test)]
+    pub converted: usize,
     pub cursor: [u16; 3],
     pub pictures: Vec<Picture>,
 }
-type ImageCache = HashMap<(u32, u64), (Arc<RenderImage>, u32, u32)>;
+#[cfg(any(test, feature = "timeline-bench"))]
+impl Screen {
+    pub fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.rows.iter().flat_map(|row| row.iter())
+    }
+}
+// The SDK dirty iterator is consumptive. All views share the last successfully
+// converted rows, not a delta that only the first reader can apply.
+#[derive(Default)]
+struct Viewport {
+    raw: Vec<RawCell>,
+    dirty: Vec<u8>,
+    rows: Vec<Arc<[Cell]>>,
+}
+type ImageCache = HashMap<(u32, u64), (Arc<Pixels>, u32, u32)>;
 pub struct Terminal {
     handle: NonNull<c_void>,
     size: Size,
-    raw: RefCell<Vec<RawCell>>,
+    viewport: RefCell<Viewport>,
     cache: RefCell<ImageCache>,
     anchor: Option<usize>,
 }
@@ -173,7 +197,7 @@ impl Terminal {
         Ok(Self {
             handle,
             size: s,
-            raw: RefCell::default(),
+            viewport: RefCell::default(),
             cache: RefCell::default(),
             anchor: None,
         })
@@ -183,6 +207,7 @@ impl Terminal {
     }
     pub fn resize(&mut self, s: Size) -> bool {
         if unsafe { vt_resize(self.ptr(), s.cols, s.rows, s.width, s.height) } {
+            self.viewport.get_mut().rows.clear();
             self.size = s;
             self.anchor = None;
             return true;
@@ -199,6 +224,7 @@ impl Terminal {
         unsafe { vt_end_sync(self.ptr()) }
     }
     pub fn apply_appearance(&mut self, style: &super::appearance::Appearance) {
+        self.viewport.get_mut().rows.clear();
         let mut palette = [u32::MAX; 256];
         for (&index, &value) in &style.palette {
             palette[index as usize] = value;
@@ -351,19 +377,53 @@ impl Terminal {
         };
         buf[..n].to_vec()
     }
+    pub fn release_viewport(&mut self) {
+        *self.viewport.get_mut() = Viewport::default();
+        *self.cache.get_mut() = ImageCache::default();
+    }
+    #[cfg(any(test, feature = "timeline-bench"))]
     pub fn snapshot(&self) -> Screen {
-        let mut raw = self.raw.borrow_mut();
-        let n = self.size.cols as usize * self.size.rows as usize;
+        self.try_snapshot().expect("invalid terminal snapshot")
+    }
+    pub fn try_snapshot(&self) -> Option<Screen> {
+        let mut viewport = self.viewport.borrow_mut();
+        let Viewport { raw, dirty, rows } = &mut *viewport;
+        let cols = usize::from(self.size.cols);
+        let height = usize::from(self.size.rows);
+        let n = cols * height;
         raw.resize_with(n, || unsafe { std::mem::zeroed() });
+        dirty.resize(height, 0);
         let mut cursor = [0, 0, u16::MAX];
-        if !unsafe { vt_snapshot(self.ptr(), raw.as_mut_ptr(), n, cursor.as_mut_ptr()) } {
-            return Screen {
-                cells: vec![],
-                cursor,
-                pictures: vec![],
-            };
+        let full = rows.is_empty();
+        // SAFETY: both buffers match the exact viewport dimensions checked in C.
+        if !unsafe {
+            vt_snapshot(
+                self.ptr(),
+                raw.as_mut_ptr(),
+                n,
+                cursor.as_mut_ptr(),
+                dirty.as_mut_ptr(),
+                height,
+                full,
+            )
+        } {
+            rows.clear();
+            return None;
         }
-        let cells = raw.iter().map(Cell::from).collect();
+        for (y, &changed) in dirty.iter().enumerate() {
+            if changed == 0 {
+                continue;
+            }
+            let row = raw[y * cols..(y + 1) * cols]
+                .iter()
+                .map(Cell::from)
+                .collect();
+            if full {
+                rows.push(row);
+            } else {
+                rows[y] = row;
+            }
+        }
         let mut pictures = Vec::new();
         let mut cache = self.cache.borrow_mut();
         if unsafe { vt_images(self.ptr()) } {
@@ -383,7 +443,7 @@ impl Terminal {
                         continue;
                     }
                     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-                    let Some(image) = super::graphics::upload(w, h, bytes) else {
+                    let Some(image) = super::graphics::copy_pixels(w, h, bytes) else {
                         continue;
                     };
                     entry.insert((image, w, h));
@@ -397,21 +457,140 @@ impl Terminal {
                 });
             }
         }
-        cache.retain(|key, _| {
-            pictures
+        if !cache.is_empty() {
+            let visible: std::collections::HashSet<_> = pictures
                 .iter()
-                .any(|p| (p.placement.id, p.placement.generation) == *key)
-        });
+                .map(|p| (p.placement.id, p.placement.generation))
+                .collect();
+            cache.retain(|key, _| visible.contains(key));
+        }
         pictures.sort_by_key(|p| (p.placement.layer, p.placement.z));
-        Screen {
-            cells,
+        Some(Screen {
+            rows: rows.clone(),
+            #[cfg(test)]
+            converted: dirty.iter().filter(|&&d| d != 0).count() * cols,
             cursor,
             pictures,
-        }
+        })
     }
     #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
     pub fn find_history(&self, c: char) -> Option<usize> {
         (0..self.scrollbar().0)
             .find(|row| unsafe { vt_first_char(self.ptr(), *row as u32) } == c as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::emulator::{Emulator, TEST_SIZE};
+
+    #[test]
+    fn incremental_matches_fresh_full_viewport() {
+        let mut fast = Emulator::new(TEST_SIZE);
+        let mut slow = Emulator::new(TEST_SIZE);
+        let check = |a: &Emulator, b: &mut Emulator| {
+            b.term.release_viewport();
+            let expected = b.term.snapshot();
+            let actual = a.term.snapshot();
+            assert_eq!(actual.cursor, expected.cursor);
+            assert_eq!(actual.rows.len(), expected.rows.len());
+            for (i, (row, reference)) in actual.rows.iter().zip(&expected.rows).enumerate() {
+                assert_eq!(row, reference, "row {i}");
+            }
+            assert_eq!(actual.pictures.len(), expected.pictures.len());
+            for (l, r) in actual.pictures.iter().zip(&expected.pictures) {
+                // Generation is unique to an upload, not comparable across SDK instances.
+                assert_eq!(
+                    l.placement,
+                    Placement {
+                        generation: l.placement.generation,
+                        ..r.placement
+                    }
+                );
+                assert_eq!(l.image.as_bytes(0), r.image.as_bytes(0));
+            }
+            let second = a.term.snapshot();
+            assert_eq!(second.converted, 0);
+            assert!(
+                second
+                    .rows
+                    .iter()
+                    .zip(&actual.rows)
+                    .all(|(x, y)| Arc::ptr_eq(x, y))
+            );
+        };
+        for data in [
+            "你好 👩‍💻 a\u{301}\x1b[31m red\x1b[0m".as_bytes(),
+            b"\x1b[?1049hALT",
+            b"\x1b[?1049l",
+            b"\x1b]4;1;#abcdef\x07",
+            b"\x1b[2J\x1b[H",
+            &b"abc\r\n".repeat(36),
+        ] {
+            for bytes in data.chunks(5) {
+                fast.feed(bytes);
+                slow.feed(bytes);
+                check(&fast, &mut slow);
+            }
+        }
+        for kind in [1, 0, 4, 0] {
+            for e in [&mut fast, &mut slow] {
+                e.term.select(kind, 96 * 18, 96 * 20);
+            }
+            check(&fast, &mut slow);
+        }
+        for e in [&mut fast, &mut slow] {
+            e.term.scroll_display(Scroll::Delta(4));
+        }
+        check(&fast, &mut slow);
+        let image = crate::terminal::graphics::test_frame();
+        for e in [&mut fast, &mut slow] {
+            e.resize(Size {
+                cols: 80,
+                rows: 24,
+                ..TEST_SIZE
+            });
+            e.term.scroll_display(Scroll::Bottom);
+            e.feed(&image);
+        }
+        check(&fast, &mut slow);
+        for e in [&mut fast, &mut slow] {
+            e.feed(b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+        }
+        check(&fast, &mut slow);
+        fast.term.release_viewport();
+        check(&fast, &mut slow);
+    }
+    #[test]
+    fn invalid_dimensions_retry_in_full_without_changing_the_last_frame() {
+        let mut em = Emulator::new(TEST_SIZE);
+        let first = em.term.snapshot();
+        em.feed(b"latest");
+        em.term.size.rows -= 1;
+        assert!(em.term.try_snapshot().is_none());
+        em.term.size = TEST_SIZE;
+        let next = em.term.snapshot();
+        assert_eq!(first.rows[0][0].c, ' ');
+        assert_eq!(next.rows[0][0].c, 'l');
+        assert_eq!(
+            next.converted,
+            usize::from(TEST_SIZE.rows) * usize::from(TEST_SIZE.cols)
+        );
+    }
+    #[test]
+    fn single_edit_reuses_clean_rows() {
+        let mut em = Emulator::new(Size {
+            cols: 200,
+            rows: 60,
+            ..TEST_SIZE
+        });
+        let a = em.term.snapshot();
+        em.feed(b"\x1b[2;4HA");
+        let b = em.term.snapshot();
+        assert!((200..=400).contains(&b.converted));
+        assert_eq!(b.rows[1][3].c, 'A');
+        assert_eq!(a.rows[1][3].c, ' ');
+        assert!(Arc::ptr_eq(&a.rows[59], &b.rows[59]));
     }
 }

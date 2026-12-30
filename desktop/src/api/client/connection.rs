@@ -776,13 +776,49 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_remote_terminal_round_trip() -> Result<()> {
-        use crate::terminal::{Group, LaunchTarget, Manager, Status, emulator::TEST_SIZE};
-        use tokio::time::{sleep, timeout};
-
         if crate::sidecar::resolve_daemon_binary().is_err() {
             eprintln!("requires a built tukad");
             return Ok(());
         }
+        remote_pty(None).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires isolated HOME and an explicit local TUKA_DAEMON_BIN"]
+    async fn real_remote_terminal_latency() -> Result<()> {
+        anyhow::ensure!(std::env::var_os("TUKA_DAEMON_BIN").is_some());
+        for rtt in [0, 80, 150] {
+            remote_pty(Some(rtt)).await?;
+        }
+        Ok(())
+    }
+
+    // Small, isolated HTTP writes: delay both directions, including the
+    // independent output stream. Never inspect/log the forwarded data.
+    async fn relay_delayed(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        delay: Duration,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0; 16384];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return to.shutdown().await;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            to.write_all(&buf[..n]).await?;
+        }
+    }
+
+    async fn remote_pty(rtt: Option<u64>) -> Result<()> {
+        use crate::terminal::{Group, LaunchTarget, Manager, Status, emulator::TEST_SIZE};
+        use tokio::time::{sleep, timeout};
+
         let root = std::env::temp_dir().join(format!("remote-pty-{}", id()));
         let data = root.join("data");
         let workspace = root.join("workspace");
@@ -799,6 +835,24 @@ mod tests {
         )?;
         let daemon = SidecarManager::start_managed_for_test(&data).context("start test sidecar")?;
         let result = timeout(Duration::from_secs(30), async {
+            let mut proxy = tokio::task::JoinSet::new();
+            let addr = if let Some(ms) = rtt {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let endpoint = listener.local_addr()?;
+                let delay = Duration::from_millis(ms / 2);
+                proxy.spawn(async move {
+                    let mut streams = tokio::task::JoinSet::new();
+                    while let Ok((client, _)) = listener.accept().await {
+                        let (read, write) = client.into_split();
+                        let (up, down) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
+                        streams.spawn(relay_delayed(read, down, delay));
+                        streams.spawn(relay_delayed(up, write, delay));
+                    }
+                });
+                endpoint
+            } else {
+                addr
+            };
             let profile = Profile {
                 id: id(),
                 name: "PTY".into(),
@@ -872,8 +926,7 @@ mod tests {
                     .unwrap()
                     .term
                     .snapshot()
-                    .cells
-                    .into_iter()
+                    .cells()
                     .map(|c| c.c)
                     .collect::<String>()
             };
@@ -908,6 +961,50 @@ mod tests {
                 changes.recv().await?;
             }
             assert_eq!(screen().matches("TUKA-42").count(), 1);
+
+            if let Some(ms) = rtt {
+                // Keep mode stable while eight independent submit boundaries
+                // accumulate behind an outstanding POST. Never echo the marker.
+                session.input(b"printf 'BENCH-%s\\n' READY; for i in 1 2 3 4 5 6 7 8; do read -r x; printf 'R-%s-%s\\n' \"$i\" \"$x\"; done\r".to_vec());
+                while !screen().contains("BENCH-READY") {
+                    changes.recv().await?;
+                }
+                let epoch = session.mode().map_err(anyhow::Error::msg)?.1;
+                let mut pending = Vec::new();
+                let mut peak = 0;
+                for i in 1..=8 {
+                    let start = Instant::now();
+                    let ack = session.submit(format!("{i}\r").into_bytes(), epoch)
+                        .map_err(anyhow::Error::msg)?;
+                    peak = peak.max(session.queued_inputs());
+                    pending.push((start, ack));
+                }
+                // A slow echo must not delay observing the next HTTP acknowledgement.
+                let starts: Vec<_> = pending.iter().map(|(start, _)| *start).collect();
+                let (acks, echoes) = tokio::join!(
+                    futures_util::future::join_all(pending.into_iter().map(|(start, ack)| async move {
+                        ack.recv().await.unwrap().unwrap();
+                        start.elapsed().as_micros()
+                    })),
+                    async {
+                        let mut echoes = Vec::new();
+                        for (index, start) in starts.iter().enumerate() {
+                            let i = index + 1;
+                            let marker = format!("R-{i}-{i}");
+                            while !screen().contains(&marker) {
+                                changes.recv().await.unwrap();
+                            }
+                            echoes.push(start.elapsed().as_micros());
+                        }
+                        echoes
+                    }
+                );
+                let text = screen();
+                for i in 1..=8 {
+                    assert_eq!(text.matches(&format!("R-{i}-{i}")).count(), 1);
+                }
+                println!("terminal-remote: rtt_ms={ms} queued_peak={peak} ack_us={acks:?} grid_us={echoes:?}");
+            }
 
             // Exercise the full shell → PTY → HTTP → Ghostty → GPUI image path.
             // Send printable command text so an echoed command cannot draw the image.

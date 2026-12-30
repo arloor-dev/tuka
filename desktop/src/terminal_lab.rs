@@ -142,6 +142,7 @@ fn recorder(id: u64) {
         below.as_bytes(),
         limit.as_bytes(),
     ];
+    let mut probes = 0;
     let mut input = std::io::stdin().lock();
     let (mut stage, mut offset, mut seq) = (0, 0, 0u32);
     let start = Instant::now();
@@ -172,6 +173,13 @@ fn recorder(id: u64) {
             std::process::exit(17);
         }
         for &byte in &buf[..n] {
+            // A synthetic key has no local echo. Its unique marker must reach
+            // the painted frame before the next key can be issued.
+            if id == 1 && stage == 0 && offset == 0 && byte == 7 && probes < PROBES {
+                probes += 1;
+                write!(out, "\x1b[4;1HACK-{probes:04}\x1b[3;1H").unwrap();
+                continue;
+            }
             if id != 1 || expected.get(stage).and_then(|v| v.get(offset)) != Some(&byte) {
                 write!(out, "\x1b]2;MISMATCH\x07").unwrap();
                 out.flush().unwrap();
@@ -395,6 +403,24 @@ async fn resize_panel(win: WindowHandle<Root>, cx: &mut AsyncApp, follow: bool) 
     println!("PASS: PTY divider-{follow}");
 }
 
+const PROBES: usize = 200;
+thread_local! {
+    static WAIT_PAINT: std::cell::RefCell<Option<(String, tokio::sync::oneshot::Sender<Instant>)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn painted(label: impl FnOnce(&mut String)) {
+    WAIT_PAINT.with_borrow_mut(|pending| {
+        if let Some((marker, _)) = pending {
+            let now = Instant::now();
+            let mut text = String::new();
+            label(&mut text);
+            if text.contains(marker.as_str()) {
+                let _ = pending.take().unwrap().1.send(now);
+            }
+        }
+    });
+}
+
 async fn input(cx: &mut AsyncApp) {
     let win = open(cx).await;
     pause(cx, 300).await;
@@ -409,6 +435,31 @@ async fn input(cx: &mut AsyncApp) {
     let now = ack(cx, &s, 0).await;
     assert!(now.0 == pid && now.1 > seq);
     phase(win, cx, "focus-grid");
+    let mut samples = Vec::with_capacity(PROBES);
+    for i in 1..=PROBES {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        WAIT_PAINT.with_borrow_mut(|p| *p = Some((format!("ACK-{i:04}"), tx)));
+        let start = cx
+            .update_window(win.into(), |_, w, cx| {
+                let grid = app(cx).read(cx).replay_terminal_view();
+                if !w.is_window_active() || !w.is_visible() {
+                    eprintln!("PTY input requires a foreground window in an unlocked session.");
+                    std::process::exit(2);
+                }
+                assert!(grid.read(cx).focus.is_focused(w));
+                let key = gpui::Keystroke::parse("ctrl-g").unwrap();
+                let start = Instant::now();
+                w.dispatch_keystroke(key, cx);
+                start
+            })
+            .unwrap();
+        samples.push((rx.await.unwrap() - start).as_micros());
+    }
+    samples.sort_unstable();
+    println!(
+        "terminal-input-paint: n={PROBES} us={}/{}/{}",
+        samples[99], samples[189], samples[197]
+    );
     cx.update_window(win.into(), |_, w, cx| {
         let grid = app(cx).read(cx).replay_terminal_view();
         assert!(grid.read(cx).focus.is_focused(w));
@@ -493,8 +544,8 @@ async fn input(cx: &mut AsyncApp) {
             let e = lock.as_ref().unwrap();
             e.term
                 .snapshot()
-                .cells
-                .chunks(e.size.cols as usize)
+                .rows
+                .iter()
                 .position(|row| row[0].c == 'R')
                 .expect("missing READY") as f32
         };
@@ -650,8 +701,7 @@ async fn input(cx: &mut AsyncApp) {
             .unwrap()
             .term
             .snapshot()
-            .cells
-            .into_iter()
+            .cells()
             .map(|cell| cell.c)
             .collect();
         assert!(text.contains("FINAL-3"));

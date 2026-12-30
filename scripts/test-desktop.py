@@ -22,7 +22,7 @@ import uuid
 from desktop_tests.suites import plan, SUITES, SCENES
 
 ROOT = Path(__file__).resolve().parents[1]
-MAC_CLIENT = ('desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
+MAC_CLIENT = ('desktop/macos/stage-update.sh', 'desktop/macos/credentials/client.m', 'desktop/macos/credentials/protocol.h')
 INPUTS = ('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/build.rs', 'desktop/tuka.rc',
           'desktop/src', 'desktop/assets', 'crates/tuka-pty/Cargo.toml', 'crates/tuka-pty/src', 'desktop/terminal_libs.py', *MAC_CLIENT, 'testdata/session-runs/v1')
 HOSTS = {'macos': 'macmini', 'windows': 'windows'}

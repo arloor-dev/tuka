@@ -40,37 +40,34 @@ mod unix {
         fs::File,
         io,
         os::fd::{AsRawFd, BorrowedFd},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
     };
     // Duplicated descriptors share O_NONBLOCK. Unlike portable-pty's UnixMasterWriter,
     // dropping this writer cannot inject a newline and execute an unfinished command.
-    struct Stream(File, Arc<AtomicBool>);
+    struct Stream(File, Arc<io::PipeReader>);
     impl Stream {
         fn ready(&self, events: i16) -> io::Result<bool> {
-            let mut p = libc::pollfd {
-                fd: self.0.as_raw_fd(),
-                events,
-                revents: 0,
-            };
-            loop {
-                let stopped = self.1.load(Ordering::Acquire);
-                if stopped && events == libc::POLLOUT {
-                    return Ok(false);
-                }
-                let n = unsafe { libc::poll(&mut p, 1, if stopped { 0 } else { 100 }) };
-                if n < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if n > 0 {
-                    return Ok(true);
-                }
-                if stopped {
-                    return Ok(false);
-                }
+            // Closing the sole writer produces persistent EOF/HUP for BOTH
+            // waiters. Neither consumes the notification, even on a late poll.
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.0.as_raw_fd(),
+                    events,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.1.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: both file descriptors remain owned for the whole wait.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                return Err(io::Error::last_os_error());
             }
+            // Drain already readable output, but never initiate another write
+            // after shutdown, including when both descriptors became ready.
+            Ok(fds[0].revents != 0 && (events == libc::POLLIN || fds[1].revents == 0))
         }
     }
     impl Read for Stream {
@@ -95,7 +92,7 @@ mod unix {
         }
     }
     pub struct Process {
-        stopped: Arc<AtomicBool>,
+        stop: Option<io::PipeWriter>,
         master: Box<dyn MasterPty + Send>,
         child: Box<dyn Child + Send + Sync>,
         pid: i32,
@@ -105,7 +102,8 @@ mod unix {
         pub fn spawn(dir: &Path, exe: &Path, args: &[&str], s: Size) -> Result<Pipes> {
             ensure!(shell::directory(dir)? == dir, "启动目录已改变");
             let pair = native_pty_system().openpty(size(s))?;
-            let stopped = Arc::new(AtomicBool::new(false));
+            let (stopped, stop) = io::pipe()?;
+            let stopped = Arc::new(stopped);
             let fd = pair
                 .master
                 .as_raw_fd()
@@ -116,10 +114,7 @@ mod unix {
                 File::from(borrowed.try_clone_to_owned()?),
                 stopped.clone(),
             ));
-            let writer = Box::new(Stream(
-                File::from(borrowed.try_clone_to_owned()?),
-                stopped.clone(),
-            ));
+            let writer = Box::new(Stream(File::from(borrowed.try_clone_to_owned()?), stopped));
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             ensure!(
                 flags >= 0
@@ -149,7 +144,7 @@ mod unix {
                 reader,
                 writer,
                 process: Self {
-                    stopped,
+                    stop: Some(stop),
                     master: pair.master,
                     child,
                     pid,
@@ -200,11 +195,42 @@ mod unix {
     }
     impl Drop for Process {
         fn drop(&mut self) {
-            self.stopped.store(true, Ordering::Release);
+            drop(self.stop.take());
             if !self.done {
                 self.terminate(true);
                 let _ = self.child.wait();
             }
         }
+    }
+
+    #[test]
+    fn shutdown_wakes_waiters_and_preserves_only_readable_tail() {
+        use std::{os::fd::OwnedFd, os::unix::net::UnixStream, sync::Barrier, thread};
+        let (read, stop) = io::pipe().unwrap();
+        let stopped = Arc::new(read);
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut late = Stream(File::from(OwnedFd::from(socket)), stopped.clone());
+        let start = Arc::new(Barrier::new(3));
+        let waiters = (0..2)
+            .map(|_| {
+                let start = start.clone();
+                let stream = Stream(late.0.try_clone().unwrap(), stopped.clone());
+                thread::spawn(move || {
+                    start.wait();
+                    stream.ready(libc::POLLIN).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        drop(stop);
+        for waiter in waiters {
+            assert!(!waiter.join().unwrap());
+        }
+        peer.write_all(b"tail").unwrap();
+        assert_eq!(late.write(b"x").unwrap(), 0);
+        let mut bytes = Vec::new();
+        late.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"tail");
     }
 }

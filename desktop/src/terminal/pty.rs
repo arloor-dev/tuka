@@ -1,5 +1,5 @@
 use super::emulator::Size;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use super::shell;
 #[cfg(test)]
 use std::io::{Read, Write};
@@ -223,8 +223,7 @@ mod tests {
                     matched |= emulator
                         .term
                         .snapshot()
-                        .cells
-                        .into_iter()
+                        .cells()
                         .map(|cell| cell.c)
                         .collect::<String>()
                         .contains("SHELL-ghostty");

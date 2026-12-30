@@ -53,6 +53,42 @@ def replay_env(case):
     return env
 
 
+def percentiles(text, prefix, unit, expected=None):
+    rows = re.findall(r'^' + re.escape(prefix) + r' n=(\d+) ' + unit +
+                      r'=(\d+)/(\d+)/(\d+)$', text, re.M)
+    if len(rows) != 1:
+        raise AssertionError('missing or ambiguous ' + prefix)
+    n, p50, p95, p99 = map(int, rows[0])
+    if not n or (expected is not None and n != expected) or not p50 <= p95 <= p99:
+        raise AssertionError('invalid ' + prefix)
+    return dict(n=n, p50=p50, p95=p95, p99=p99)
+
+
+def terminal_profiles(text):
+    if 'terminal-lifecycle: sessions=100 remaining=0' not in text.splitlines():
+        raise AssertionError('incomplete terminal lifecycle')
+    profiles = {}
+    for size in ('96x20', '200x60'):
+        cols = int(size.split('x')[0])
+        for case in ('edit', 'cursor', 'idle'):
+            key = size + ' ' + case
+            prefix = 'terminal-profile: ' + key
+            lines = [line for line in text.splitlines() if line.startswith(prefix + ' ')]
+            if len(lines) != 1:
+                raise AssertionError('missing or ambiguous ' + key)
+            timing, _, cells = lines[0].partition(' converted=')
+            sample = percentiles(timing, prefix, 'ns', 1000)
+            if not cells.isdecimal() or int(cells) % cols:
+                raise AssertionError('invalid conversion count: ' + key)
+            converted = int(cells)
+            if (case == 'idle' and converted) or (case == 'edit' and
+                                                  not cols * 1000 <= converted <= cols * 2000):
+                raise AssertionError('excess or missing conversion: ' + key)
+            profiles[key] = dict(sample, converted=converted)
+    return dict(snapshot_ns=profiles, contention_us=percentiles(
+        text, 'terminal-contention: images=1000', 'wait_us'))
+
+
 def validate(case, code, text, macos=False):
     if case == 'ax' and code == 2 and 'foreground' in text:
         raise EnvironmentMismatch('AX foreground unavailable')
@@ -61,6 +97,7 @@ def validate(case, code, text, macos=False):
     passed = [line for line in text.splitlines() if line.startswith('PASS: ')]
     if case in PTY_CASES:
         if case == 'pty-input':
+            percentiles(text, 'terminal-input-paint:', 'us', 200)
             required = ['routing', 'preview', 'keys', 'paste', 'quote', 'clipboard', 'quote-limits',
                         'divider-true', 'divider-false', 'sources', 'replaced', 'groups', 'cmd-w', 'closed']
         else:
@@ -74,6 +111,12 @@ def validate(case, code, text, macos=False):
     if not any(line.startswith('PASS: ' + marker) for line in passed):
         raise AssertionError('missing PASS: ' + marker)
     if case == 'terminal':
+        percentiles(text, 'terminal-paint:', 'ns')
+        percentiles(text, 'terminal-ui: images=1000', 'wait_us')
+        if not re.search(r'^terminal-runs: rebuilt=[1-9]\d*$', text, re.M):
+            raise AssertionError('missing terminal run count')
+        if 'terminal-hidden: renders=0' not in text.splitlines():
+            raise AssertionError('hidden terminal redrew or probe missing')
         if macos and 'PASS: terminal AX grid, panel and controls' not in passed:
             raise AssertionError('missing terminal AX')
         counts = re.search(r'100000 lines in .+, grid renders=(\d+), workspace renders=(\d+), timeline renders=(\d+)', text)

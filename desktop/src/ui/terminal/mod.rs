@@ -15,7 +15,7 @@ use crate::terminal::{
 };
 use gpui::*;
 use gpui_component::{ActiveTheme, WindowExt as _, menu::ContextMenuExt as _};
-use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 pub enum Command {
     Close,
@@ -115,6 +115,29 @@ fn terminal_fonts(
     )
 }
 type Dispatch = Rc<dyn Fn(Command, &mut Window, &mut App)>;
+
+// drop_image evicts across windows. Count visible views, not placements or
+// strong references (which also include the emulator and GPUI's last scene).
+#[derive(Default)]
+struct VisibleImages(std::collections::HashMap<*const RenderImage, usize>);
+impl Global for VisibleImages {}
+impl VisibleImages {
+    fn add(&mut self, image: &Arc<RenderImage>) {
+        *self.0.entry(Arc::as_ptr(image)).or_default() += 1;
+    }
+    fn remove(&mut self, image: &Arc<RenderImage>) -> bool {
+        let key = Arc::as_ptr(image);
+        let Some(count) = self.0.get_mut(&key) else {
+            return false;
+        };
+        *count -= 1;
+        if *count != 0 {
+            return false;
+        }
+        self.0.remove(&key);
+        true
+    }
+}
 pub struct View {
     pub session: Arc<Session>,
     pub focus: FocusHandle,
@@ -130,6 +153,8 @@ pub struct View {
     pub watch: Option<Task<()>>,
     valid: Rc<dyn Fn(&App) -> bool>,
     frame: Option<Rc<paint::Frame>>,
+    frame_ack: Option<tokio::sync::oneshot::Sender<()>>,
+    retrying_snapshot: bool,
 }
 impl View {
     #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
@@ -165,13 +190,36 @@ impl View {
             }
         })
         .detach();
+        session.attach_view();
+        if !cx.has_global::<VisibleImages>() {
+            cx.set_global(VisibleImages::default());
+        }
         let rx = session.subscribe();
         cx.on_release(|view, cx| {
             // Even a brief visit between two sweeps restarts the background timeout.
             view.session.mark_activity();
+            if view.session.detach_view() {
+                let session = view.session.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        session.release_hidden_viewport();
+                    })
+                    .detach();
+            }
             if let Some(frame) = view.frame.take() {
-                for image in frame.images() {
-                    cx.drop_image(image.clone(), None);
+                let images: Vec<_> = frame.images().cloned().collect();
+                if !images.is_empty() {
+                    // Run after GPUI has returned the borrowed window to App.windows.
+                    cx.spawn(async move |cx| {
+                        cx.update(|cx| {
+                            for image in images {
+                                if cx.global_mut::<VisibleImages>().remove(&image) {
+                                    cx.drop_image(image, None);
+                                }
+                            }
+                        })
+                    })
+                    .detach();
                 }
             }
         })
@@ -180,8 +228,12 @@ impl View {
         let mut selection = session.has_selection();
         let watch = cx.spawn_in(window, async move |view, cx| {
             while rx.recv().await.is_ok() {
+                // One request in flight per view. The capacity-one subscription
+                // keeps the final wake even if the producer stops between frames.
+                let (tx, painted) = tokio::sync::oneshot::channel();
                 if view
                     .update_in(cx, |this, window, cx| {
+                        this.frame_ack = Some(tx);
                         let current = this.session.status();
                         let selected = this.session.has_selection();
                         if current != status || selection != selected {
@@ -196,9 +248,9 @@ impl View {
                 {
                     break;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                if painted.await.is_err() {
+                    break;
+                }
             }
         });
         Self {
@@ -216,7 +268,17 @@ impl View {
             watch: Some(watch),
             valid,
             frame: None,
+            frame_ack: None,
+            retrying_snapshot: false,
         }
+    }
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn frame_contains(&self, marker: &str) -> bool {
+        let mut label = String::new();
+        if let Some(frame) = &self.frame {
+            frame.append_label(&mut label);
+        }
+        label.contains(marker)
     }
     pub fn composing(&self) -> bool {
         !self.marked.is_empty()
@@ -301,19 +363,32 @@ impl Render for View {
             {
                 session.apply_pending_appearance(e);
                 e.set_appearance(&style);
-                let next = Rc::new(paint::Frame::snapshot(e));
+                let next = paint::Frame::capture(e, self.frame.as_deref());
                 drop(g);
-                if let Some(old) = &self.frame {
-                    for image in old.images() {
-                        if !next.images().any(|new| Arc::ptr_eq(image, new)) {
-                            cx.drop_image(image.clone(), Some(window));
+                if let Some(next) = next {
+                    self.retrying_snapshot = false;
+                    for image in next.images() {
+                        cx.global_mut::<VisibleImages>().add(image);
+                    }
+                    if let Some(old) = &self.frame {
+                        for image in old.images() {
+                            if cx.global_mut::<VisibleImages>().remove(image) {
+                                cx.drop_image(image.clone(), Some(window));
+                            }
                         }
                     }
+                    self.frame = Some(Rc::new(next));
+                } else if !self.retrying_snapshot {
+                    // Retry once in full. A persistent SDK failure must not animate.
+                    self.retrying_snapshot = true;
+                    window.request_animation_frame();
                 }
-                self.frame = Some(next);
             }
         } else {
             window.request_animation_frame()
+        }
+        if let Some(tx) = self.frame_ack.take() {
+            let _ = tx.send(());
         }
         let frame = self.frame.clone();
         let scrolled = frame.as_ref().is_some_and(|f| f.offset() > 0);
@@ -458,6 +533,8 @@ impl Render for View {
                             }
                         });
                         if let Some(frame) = frame {
+                            #[cfg(feature = "timeline-bench")]
+                            let started = std::time::Instant::now();
                             let cursor = frame.paint(
                                 b,
                                 cell,
@@ -471,6 +548,14 @@ impl Render for View {
                                 w,
                                 cx,
                             );
+                            #[cfg(feature = "timeline-bench")]
+                            super::chat_view::bench::TERMINAL_PAINT_NS.with(|samples| {
+                                if let Some(samples) = samples.borrow_mut().as_mut() {
+                                    samples.push(started.elapsed().as_nanos());
+                                }
+                            });
+                            #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
+                            crate::terminal_lab::painted(|text| frame.append_label(text));
                             entity.update(cx, |v, _| v.cursor = cursor)
                         }
                         w.handle_input(&focus, ElementInputHandler::new(b, entity), cx);

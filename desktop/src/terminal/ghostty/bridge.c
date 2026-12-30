@@ -225,7 +225,12 @@ static uint32_t color(GhosttyRenderStateRowCells cells,
 #define CELL(key, arg)                                                         \
   ghostty_render_state_row_cells_get(                                          \
       v->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_##key, arg)
-bool vt_snapshot(Vt *v, Cell *out, size_t cap, uint16_t *cursor) {
+bool vt_snapshot(Vt *v, Cell *out, size_t cap, uint16_t *cursor,
+                 uint8_t *dirty, size_t rows, bool full) {
+  const size_t cols = v->size.columns;
+  if (rows != v->size.rows || !cols || cap != rows * cols)
+    return false;
+  memset(dirty, 0, rows);
   if (ghostty_render_state_update(v->state, v->t) ||
       STATE(ROW_ITERATOR, &v->rows))
     return false;
@@ -239,16 +244,22 @@ bool vt_snapshot(Vt *v, Cell *out, size_t cap, uint16_t *cursor) {
     STATE(CURSOR_VIEWPORT_Y, cursor + 1);
   }
   cursor[2] = visible && has ? (uint16_t)style : UINT16_MAX;
-  // The Rust scratch grid remains allocated between snapshots. Ghostty marks
-  // the entire screen dirty on first render, resize and screen switches.
-  uint16_t y;
-  while (ghostty_render_state_row_iterator_next_dirty(v->rows, &y)) {
-    size_t n = (size_t)y * v->size.columns;
+  // A detached viewport may have discarded its scratch grid after clean().
+  uint16_t y = 0;
+  size_t count = 0;
+  while (full ? ghostty_render_state_row_iterator_next(v->rows)
+              : ghostty_render_state_row_iterator_next_dirty(v->rows, &y)) {
+    if (full)
+      y = (uint16_t)count;
+    if (y >= rows || dirty[y])
+      return false;
+    size_t n = (size_t)y * cols;
+    const size_t end = n + cols;
     if (ghostty_render_state_row_get(
             v->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &v->cells))
       return false;
     while (ghostty_render_state_row_cells_next(v->cells)) {
-      if (n >= cap)
+      if (n >= end)
         return false;
       Cell *c = &out[n++];
       GhosttyCell raw = 0;
@@ -281,8 +292,12 @@ bool vt_snapshot(Vt *v, Cell *out, size_t cap, uint16_t *cursor) {
         c->len = 1;
       }
     }
+    if (n != end)
+      return false;
+    dirty[y] = 1;
+    count++;
   }
-  return !ghostty_render_state_clean(v->state);
+  return (!full || count == rows) && !ghostty_render_state_clean(v->state);
 }
 typedef struct {
   uint64_t generation;

@@ -33,7 +33,7 @@ fn cell_colors(c: &Cell, fg: Hsla, bg: Hsla, appearance: &Appearance) -> (Hsla, 
 struct CellRun {
     end: usize,
     selected: bool,
-    text: String,
+    text: SharedString,
 }
 
 fn cell_run(row: &[Cell], start: usize, block_cursor: Option<usize>) -> CellRun {
@@ -41,7 +41,7 @@ fn cell_run(row: &[Cell], start: usize, block_cursor: Option<usize>) -> CellRun 
     let mut run = CellRun {
         end: start + 1,
         selected: c.selected,
-        text: String::new(),
+        text: SharedString::default(),
     };
     if block_cursor != Some(start) && c.c.is_ascii() && c.zerowidth().is_none() {
         while let Some(next) = row.get(run.end) {
@@ -63,13 +63,14 @@ fn cell_run(row: &[Cell], start: usize, block_cursor: Option<usize>) -> CellRun 
         .flags
         .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
     {
+        let mut text = String::with_capacity(run.end - start);
         for cell in &row[start..run.end] {
-            run.text
-                .push(if cell.c.is_control() { ' ' } else { cell.c });
+            text.push(if cell.c.is_control() { ' ' } else { cell.c });
         }
         if let Some(extra) = c.zerowidth() {
-            run.text.extend(extra);
+            text.extend(extra);
         }
+        run.text = text.into();
     }
     // The trailing spacer contributes width and selection, never text.
     // A leading spacer at a soft wrap belongs to its own row.
@@ -83,43 +84,85 @@ fn cell_run(row: &[Cell], start: usize, block_cursor: Option<usize>) -> CellRun 
     run
 }
 
+// Only text segmentation depends on the block cursor. Coordinates, colors,
+// DPI and font shaping stay local to the window and are evaluated at paint.
+struct Line {
+    cells: Arc<[Cell]>,
+    runs: std::cell::RefCell<Option<(Option<usize>, Vec<CellRun>)>>,
+}
+impl Line {
+    fn runs(&self, block: Option<usize>) -> std::cell::Ref<'_, [CellRun]> {
+        let mut cache = self.runs.borrow_mut();
+        if cache.as_ref().is_none_or(|(at, _)| *at != block) {
+            let mut runs = Vec::new();
+            let mut x = 0;
+            while x < self.cells.len() {
+                let run = cell_run(&self.cells, x, block);
+                x = run.end;
+                runs.push(run);
+            }
+            #[cfg(feature = "timeline-bench")]
+            crate::ui::chat_view::bench::TERMINAL_RUNS.with(|n| n.set(n.get() + runs.len()));
+            *cache = Some((block, runs));
+        }
+        drop(cache);
+        std::cell::Ref::map(self.runs.borrow(), |v| v.as_ref().unwrap().1.as_slice())
+    }
+}
+
 pub(super) struct Frame {
-    cols: usize,
-    rows: usize,
-    cells: Vec<Cell>,
+    lines: Vec<Rc<Line>>,
     cursor: [u16; 3],
     offset: usize,
     history: usize,
     pictures: Vec<Picture>,
 }
 impl Frame {
-    pub fn snapshot(e: &Emulator) -> Self {
-        let screen = e.term.snapshot();
-        Self {
-            cols: e.size.cols.into(),
-            rows: e.size.rows.into(),
-            cells: screen.cells,
+    #[cfg(test)]
+    fn snapshot(e: &Emulator) -> Self {
+        Self::capture(e, None).unwrap()
+    }
+    pub fn capture(e: &Emulator, previous: Option<&Self>) -> Option<Self> {
+        let screen = e.term.try_snapshot()?;
+        let lines = screen
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(y, cells)| {
+                if let Some(old) = previous.and_then(|f| f.lines.get(y))
+                    && Arc::ptr_eq(&old.cells, &cells)
+                {
+                    return old.clone();
+                }
+                Rc::new(Line {
+                    cells,
+                    runs: Default::default(),
+                })
+            })
+            .collect();
+        Some(Self {
+            lines,
             cursor: screen.cursor,
             offset: e.term.display_offset(),
             history: e.term.history_size(),
             pictures: screen.pictures,
-        }
+        })
     }
     pub fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
         let mut seen = std::collections::HashSet::new();
         self.pictures
             .iter()
             .filter(move |p| seen.insert(Arc::as_ptr(&p.image)))
-            .map(|p| &p.image)
+            .map(|p| std::sync::LazyLock::force(p.image.as_ref()))
     }
     pub fn offset(&self) -> usize {
         self.offset
     }
     pub fn append_label(&self, out: &mut String) {
         out.push('\n');
-        for row in self.cells.chunks(self.cols) {
+        for line in &self.lines {
             let mut s = String::new();
-            for c in row {
+            for c in line.cells.iter() {
                 if c.flags.contains(Flags::HIDDEN) {
                     s.push(' ');
                 } else if !c
@@ -161,7 +204,7 @@ impl Frame {
         };
         let [x, y, style] = self.cursor;
         let (cursor_col, cursor_row) = (x as usize, y as usize);
-        let cursor_visible = style != u16::MAX && cursor_row < self.rows;
+        let cursor_visible = style != u16::MAX && cursor_row < self.lines.len();
         let cursor_block = focused && cursor_visible && style == 1;
         let mut cursor = Bounds::new(origin(cursor_col, cursor_row), cell);
         let (sel_bg, sel_fg): (Hsla, Hsla) = if appearance.dark {
@@ -173,7 +216,7 @@ impl Frame {
         let sel_fg = appearance.selection_fg.map_or(sel_fg, |c| rgb(c).into());
         let caret: Hsla = appearance.cursor.map_or(fg, |c| rgb(c).into());
         let caret_text = appearance.cursor_text.map_or(bg, |c| rgb(c).into());
-        let draw = |text: String,
+        let draw = |text: SharedString,
                     pos: Point<Pixels>,
                     flags: Flags,
                     color: Hsla,
@@ -198,7 +241,7 @@ impl Frame {
                 underline: None,
                 strikethrough: None,
             };
-            let line = w.text_system().shape_line(text.into(), fs, &[run], None);
+            let line = w.text_system().shape_line(text, fs, &[run], None);
             if let Some(background) = background {
                 // IME preedit can mix narrow pinyin, wide glyphs and combining marks.
                 let width = align(pos.x + line.width()) - pos.x;
@@ -225,7 +268,7 @@ impl Frame {
                     clip,
                     full,
                     Default::default(),
-                    picture.image.clone(),
+                    std::sync::LazyLock::force(picture.image.as_ref()).clone(),
                     0,
                     false,
                 );
@@ -237,13 +280,12 @@ impl Frame {
         // A fallback symbol can overhang even a single-width cell. Paint all
         // backgrounds in the row before any glyphs so the next cell can't erase it.
         let mut foreground = Vec::new();
-        for (y, row) in self.cells.chunks(self.cols).enumerate() {
+        for (y, line) in self.lines.iter().enumerate() {
             let block_col = (cursor_block && y == cursor_row).then_some(cursor_col);
             let mut x = 0;
-            while x < row.len() {
+            for run in line.runs(block_col).iter() {
                 let start = x;
-                let c = &row[start];
-                let run = cell_run(row, start, block_col);
+                let c = &line.cells[start];
                 x = run.end;
                 let pos = origin(start, y);
                 let width = origin(x, y).x - pos.x;
@@ -288,7 +330,7 @@ impl Frame {
                     ))
                 }
                 if !run.text.is_empty() {
-                    foreground.push((run.text, pos, f, front));
+                    foreground.push((run.text.clone(), pos, f, front));
                 }
             }
             if !underlay {
@@ -356,13 +398,13 @@ impl Frame {
         }
         if !ime.is_empty() {
             let t = ime.replace(['\n', '\r'], " ");
-            draw(t, cursor.origin, Flags::empty(), fg, Some(bg), w, cx)
+            draw(t.into(), cursor.origin, Flags::empty(), fg, Some(bg), w, cx)
         }
         // Subtle scrollback thumb on right edge when viewing history
-        if self.offset > 0 && self.history > 0 && self.rows > 0 {
-            let total = (self.history + self.rows) as f32;
+        if self.offset > 0 && self.history > 0 && !self.lines.is_empty() {
+            let total = (self.history + self.lines.len()) as f32;
             let track_h = f32::from(b.size.height);
-            let thumb_h = ((self.rows as f32 / total) * track_h).clamp(20., track_h * 0.7);
+            let thumb_h = ((self.lines.len() as f32 / total) * track_h).clamp(20., track_h * 0.7);
             let frac = 1. - (self.offset as f32 / self.history as f32).clamp(0., 1.);
             let top = b.top() + px((track_h - thumb_h) * frac);
             w.paint_quad(fill(
@@ -378,6 +420,43 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::terminal::emulator::{Size, TEST_SIZE};
+
+    #[::core::prelude::v1::test]
+    fn terminal_frames_reuse_runs_and_release_only_the_last_image_user() {
+        let mut em = Emulator::new(TEST_SIZE);
+        em.feed(b"abc\x1b[8mhidden\x1b[0m");
+        let first = Frame::snapshot(&em);
+        assert_eq!(first.lines[0].runs(None)[0].text, "abc");
+        let second = Frame::capture(&em, Some(&first)).unwrap();
+        assert!(Rc::ptr_eq(&first.lines[0], &second.lines[0]));
+        assert!(second.lines[0].runs.borrow().is_some());
+        assert_eq!(second.lines[0].runs(Some(1))[0].text, "a");
+        assert_eq!(second.lines[0].runs(None)[0].text, "abc");
+        em.feed(b"\x1b[2;1HB");
+        let other_view = Frame::snapshot(&em); // consumes the SDK dirty state
+        em.feed(b"\x1b[3;1HC");
+        let third = Frame::capture(&em, Some(&second)).unwrap();
+        // The SDK may also invalidate the row the cursor left.
+        assert!(Rc::ptr_eq(&first.lines[10], &third.lines[10]));
+        assert!(!Rc::ptr_eq(&first.lines[1], &third.lines[1]));
+        assert_eq!(other_view.lines[1].cells, third.lines[1].cells);
+        let mut label = String::new();
+        third.append_label(&mut label);
+        assert_eq!(label.trim(), "abc\nB\nC");
+        em.term.release_viewport();
+        let mut full = String::new();
+        Frame::snapshot(&em).append_label(&mut full);
+        assert_eq!(label, full);
+
+        let pixels = crate::terminal::graphics::copy_pixels(1, 1, &[1, 2, 3, 4]).unwrap();
+        let image = std::sync::LazyLock::force(pixels.as_ref());
+        let mut users = VisibleImages::default();
+        users.add(image);
+        users.add(image);
+        assert!(!users.remove(image));
+        assert!(users.remove(image));
+        assert!(users.0.is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn yazi_virtual_preview_paints_only_pixels_not_placeholder_glyphs() {
@@ -399,14 +478,14 @@ mod tests {
             (p.id, p.col, p.row, p.width, p.height),
             (80351, 1, 0, 16, 16)
         );
-        assert_eq!(cell_run(&frame.cells, 1, None).text.trim(), "");
+        assert_eq!(cell_run(&frame.lines[0].cells, 1, None).text.trim(), "");
         let mut label = String::new();
         frame.append_label(&mut label);
         assert_eq!(label.trim(), "\u{e60d}  e\u{301}");
         em.feed(b"\x1b[1;2H\x1b[0mOK");
         let frame = Frame::snapshot(&em);
         assert!(frame.pictures.is_empty());
-        assert_eq!(cell_run(&frame.cells, 1, None).text, "OK");
+        assert_eq!(cell_run(&frame.lines[0].cells, 1, None).text, "OK");
     }
 
     #[::core::prelude::v1::test]
@@ -430,9 +509,9 @@ mod tests {
             let y = 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b);
             1.05 / (y + 0.05)
         };
-        let command = on_white(&frame.cells[0]);
-        let argument = on_white(&frame.cells[5]);
-        let suggestion = &frame.cells[frame.cols + 6];
+        let command = on_white(&frame.lines[0].cells[0]);
+        let argument = on_white(&frame.lines[0].cells[5]);
+        let suggestion = &frame.lines[1].cells[6];
         assert!(suggestion.flags.contains(Flags::DIM | Flags::ITALIC));
         let prediction = on_white(suggestion);
         assert_ne!(command, argument);
@@ -449,13 +528,13 @@ mod tests {
     fn light_ansi_preserves_explicit_colors_and_dark_mode() {
         let mut em = Emulator::new(TEST_SIZE);
         em.feed(b"\x1b[37mA\x1b[37;40mB\x1b[0;38;5;255mC");
-        let stock = em.term.snapshot().cells[0].fg.unwrap();
+        let stock = em.term.snapshot().rows[0][0].fg.unwrap();
         // Identical RGB from a different source must start a separate text run.
         let [_, r, g, b] = stock.to_be_bytes();
         em.feed(format!("\x1b[37mD\x1b[38;2;{r};{g};{b}mE").as_bytes());
-        let cells = em.term.snapshot().cells;
+        let cells = &em.term.snapshot().rows[0];
         let light = Appearance::defaults(false);
-        assert_eq!(cell_run(&cells, 3, None).text, "D");
+        assert_eq!(cell_run(cells, 3, None).text, "D");
         for i in [1, 2, 4] {
             assert_eq!(
                 cell_colors(&cells[i], black(), white(), &light).0,
@@ -470,14 +549,14 @@ mod tests {
         let mut custom = light;
         custom.palette.insert(7, stock);
         em.set_appearance(&Arc::new(custom));
-        let cell = &em.term.snapshot().cells[0];
+        let cell = &em.term.snapshot().rows[0][0];
         assert_eq!(
             cell_colors(cell, black(), white(), &em.appearance).0,
             rgb(stock).into()
         );
         em.set_appearance(&Arc::new(Appearance::defaults(false)));
         em.feed(b"\x1b]4;7;rgb:12/34/56\x07");
-        let cell = &em.term.snapshot().cells[0];
+        let cell = &em.term.snapshot().rows[0][0];
         assert_eq!(
             cell_colors(cell, black(), white(), &em.appearance).0,
             rgb(0x123456).into()
@@ -491,7 +570,7 @@ mod tests {
         for col in [2, 3] {
             em.term.select(1, col, col);
             let frame = Frame::snapshot(&em);
-            let row = &frame.cells[..frame.cols];
+            let row = &frame.lines[0].cells;
             let run = cell_run(row, 2, None);
             assert!(run.selected);
             assert_eq!((run.end, run.text.as_str()), (4, "你"));
@@ -505,7 +584,7 @@ mod tests {
         let mut em = Emulator::new(TEST_SIZE);
         em.feed("\x1b[37;40m中\u{301}\x1b[7m。🚀\x1b[0mabc\x1b[31m!".as_bytes());
         let frame = Frame::snapshot(&em);
-        let row = &frame.cells[..frame.cols];
+        let row = &frame.lines[0].cells;
         assert!(row[2].flags.contains(Flags::INVERSE));
         for (start, text) in [(0, "中\u{301}"), (2, "。"), (4, "🚀")] {
             let run = cell_run(row, start, Some(2));
@@ -524,7 +603,7 @@ mod tests {
         });
         em.feed("abc界".as_bytes());
         let frame = Frame::snapshot(&em);
-        let mut rows = frame.cells.chunks(frame.cols);
+        let mut rows = frame.lines.iter().map(|line| line.cells.as_ref());
         let spacer = cell_run(rows.next().unwrap(), 3, None);
         assert_eq!((spacer.end, spacer.text.as_str()), (4, ""));
         let glyph = cell_run(rows.next().unwrap(), 0, None);

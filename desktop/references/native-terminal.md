@@ -86,11 +86,20 @@ palette = 12=#61afef
 
 `capabilities` 同时检查 `features.remoteTerminalV2`、`features.remoteTerminal` 和 `permissions.useTerminal`。在原有鉴权、实例标识和启动标识检查之外，创建、流、输入、缩放与关闭请求都带 `X-Terminal-Protocol: 2`。不兼容返回 426，Windows 运行库缺失返回 424。流响应带 `X-Terminal-Replay-End` 和 `X-Terminal-Generation`，输入携带同代次及 `X-Terminal-Seq`。旧代次写入返回 412，同代次只重试相同序号的原始字节。
 
+- 启动中的 PTY 和已注册的 PTY 共用 16 个名额。目录复核、启动进程和回滚排空不占用终端池锁。服务端在注册前再次检查请求取消和启停代次，禁用后立即重启也不会接纳旧启动结果。客户端没收到创建结果时，仍应先核对列表，不能假定服务端没有创建。
+- 桌面端按批等待确认。服务端只记最近一次完整写入的带序号请求的代次、序号和内容摘要，不保存原文。新代次首个序号不必是 1；同代次可重试最后一个序号且字节必须完全相同，或提交下一个连续序号。复用序号但内容不同、跳号或重试更早的序号均返回 `409 invalid_sequence`。兼容未带序号的 V2 写入，但不提供去重保证，不要自动重试。
+
 流仍以类型 u8、结束偏移 u64、负载长度 u32 组成 13 字节大端帧头。普通输出按绝对字节偏移续传，单帧最多 64 KiB。在首次缺口 Reset 帧中，偏移指向缓冲起点，负载是两个大端 u64，分别表示新输入代次和重放终点。跳过截断的 UTF-8、控制串或图片时，后续 Reset 用空负载推进临时偏移，单字节 `01` 表示已到安全边界。只有安全边界或完整输出帧才提交偏移。退出重放始终只读。
 
 ## 开发与验证
 
 会话由 `MainWindowHost` 持有。`src/terminal` 负责平台 PTY、模拟器与后台线程，`src/ui/terminal` 负责可见画面和输入，`src/ui/app_shell/terminals.rs` 负责工作区和草稿路由。Windows 以随包 ConPTY 和创建时 Job 属性约束进程树；macOS 使用 portable-pty 和独立 fd，避免写端析构自动发送换行。模拟器拒绝 OSC 52。新增依赖的[许可告知](../src/terminal/LICENSES.txt)编入二进制，可用 `tuka --terminal-licenses` 输出。未引入其他 GPUI、WebView 或 Zed 实现。
+
+Ghostty 的脏行状态只消费一次。每个模拟器保留最新的不可变行快照，每个可见视图按行复用文本分段；块光标变化时重做相应分段。颜色、字体、缩放、输入法和图片放置仍按当前窗口和当前帧绘制，辅助功能读取同一份快照。取帧失败先保留上一帧，再全量读取；不持续重试损坏的快照。
+
+隐藏面板仅撤销绘制订阅，不暂停解析、协议应答或标题更新。最后一个视图卸载后在后台释放可重建的网格与图片副本，重挂时重建最新可见区；历史、进程和退出末屏仍在。SDK 图片借用数据在锁内复制，GPUI 像素格式在锁外转换。同图多位置只算一份，最后一个视图不再使用时才释放纹理。
+
+每个视图最多有一次待处理的渲染通知，容量为 1 的订阅保留期间到来的最后一次唤醒。Unix 端读写线程等待 PTY 和同一条退出管道，进程对象释放时关闭管道写端，唤醒两端并排空已可读的尾部数据。代价是每个运行中的 PTY 多用两个 fd。控制线程仍检查进程退出、前台任务和同步输出截止时间；不是零唤醒。
 
 构建依赖 Python 3 和 curl。`desktop/terminal_libs.py` 校验固定版本 SDK 的 SHA-256 后解包。离线构建可用 `TUKA_TERMINAL_ARCHIVES` 指向已缓存的归档目录。Windows 桌面应用另需同目录的 `ghostty-vt.dll`。可从仓库根目录运行 `python3 scripts/bundle-tukad-windows.py` 构建独立服务端包，产物在 `desktop/target/tukad-windows-x64.zip`。
 
@@ -101,6 +110,6 @@ python3 scripts/test-desktop.py regression --platform macos --suite unit termina
 ```
 
 - `unit` 中的 `macos_system_tui_and_repl` 使用临时 HOME、固定样本和系统自带的 Vim、less、bc，检查首末行跳转、备用屏幕恢复与交互计算。`close_reaps_hup_ignoring_foreground_job` 将忽略 SIGHUP 的程序设为 PTY 独立前台进程组，关闭标签后同时检查会话状态和进程是否消失。这些测试走真实 PTY 与模拟器，不验证屏幕显示。
-- `terminal` 分别测试真实 PTY 的吞吐与回响、离线工作台的可见输出和交互。回响计时止于网格出现应答，不是按键到屏幕的延迟。可见输出直接注入模拟器，不启动用户 Shell。工作台长稳测试也不能替代终端反复开关的资源检查。
+- `terminal` 分别测试真实 PTY 的吞吐与回响、离线工作台的可见输出和交互。原生回响计时止于网格出现应答；macOS `terminal-pty` 另测按键到对应应答帧完成 canvas 绘制的耗时，两者都不是物理上屏延迟。工作台长稳测试不能替代终端反复开关的资源检查。
 
 人工验收请使用专用账户与临时项目，不连接生产实例；分别记录真实登录配置、中文输入法候选框与取消、Emoji、明暗主题和 DPI、Vim/less/tmux/REPL 的实际键鼠操作、文件拖放、托盘销毁重挂、零窗口退出取消、多窗口状态和资源回落。不要为测试实际安装更新。

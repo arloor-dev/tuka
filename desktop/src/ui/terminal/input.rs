@@ -218,9 +218,7 @@ impl View {
     fn encode_key(&self, key: &str, mods: Modifiers, action: i32) -> Vec<u8> {
         let bits = mods.shift as u16 | ((mods.control as u16) << 1) | ((mods.alt as u16) << 2);
         self.session
-            .grid
-            .lock()
-            .unwrap()
+            .input_grid()
             .as_mut()
             .map(|e| e.term.key(key, bits, action))
             .unwrap_or_default()

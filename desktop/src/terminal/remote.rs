@@ -585,8 +585,7 @@ mod tests {
             .unwrap()
             .term
             .snapshot()
-            .cells
-            .into_iter()
+            .cells()
             .map(|c| c.c)
             .collect()
     }

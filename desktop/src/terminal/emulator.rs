@@ -96,7 +96,7 @@ fn fragmented() {
         assert!(e.feed(&[*b]).is_empty())
     }
     assert!(e.paste_mode().contains(TermMode::BRACKETED_PASTE));
-    assert_eq!(e.term.snapshot().cells.into_iter().next().unwrap().c, '中');
+    assert_eq!(e.term.snapshot().cells().next().unwrap().c, '中');
     assert!(!e.feed(b"\x1b[6n").is_empty());
 }
 
@@ -222,7 +222,8 @@ fn terminal_modes_history_and_queries() {
     assert!(!em.feed(b"\x1b[14t").is_empty());
     em.feed("\x1b[38;5;120m中\x1b[38;2;11;22;33ma\u{301}".as_bytes());
     {
-        let mut cells = em.term.snapshot().cells.into_iter();
+        let screen = em.term.snapshot();
+        let mut cells = screen.cells();
         let first = cells.next().unwrap();
         assert_eq!(first.fg, Some(0x87ff87));
         assert!(
@@ -239,7 +240,7 @@ fn terminal_modes_history_and_queries() {
     em.feed(b"\x1b[?1049h");
     assert!(em.paste_mode().contains(TermMode::ALT_SCREEN));
     em.feed(b"\x1b[?1049l");
-    assert_eq!(em.term.snapshot().cells.into_iter().next().unwrap().c, '中');
+    assert_eq!(em.term.snapshot().cells().next().unwrap().c, '中');
     em.feed(&b"x\r\n".repeat(5100));
     assert_eq!(em.term.history_size(), 5000);
     em.term.scroll_display(Scroll::Delta(50));
@@ -249,7 +250,7 @@ fn terminal_modes_history_and_queries() {
     em.feed(&b"line\r\n".repeat(10000));
     em.feed(b"FOLLOW");
     assert_eq!(em.term.display_offset(), 0);
-    let screen: String = em.term.snapshot().cells.into_iter().map(|c| c.c).collect();
+    let screen: String = em.term.snapshot().cells().map(|c| c.c).collect();
     assert!(screen.contains("FOLLOW"));
 }
 
@@ -270,7 +271,7 @@ fn reloading_recolors_existing_cells_and_answers_osc_queries() {
     let mut em = Emulator::new(TEST_SIZE);
     let original = em.appearance.clone();
     em.feed(b"\x1b[31;48;5;255mA\x1b[38;2;1;2;3mB");
-    let before = em.term.snapshot().cells[0].fg;
+    let before = em.term.snapshot().rows[0][0].fg;
     let mut style = Appearance::defaults(true);
     style.palette.insert(1, 0x123456);
     style.palette.insert(255, 0xabcdef);
@@ -279,18 +280,18 @@ fn reloading_recolors_existing_cells_and_answers_osc_queries() {
     let style = Arc::new(style);
     em.set_appearance(&style);
     let screen = em.term.snapshot();
-    assert_eq!(screen.cells[0].fg, Some(0x123456));
-    assert_eq!(screen.cells[0].bg, Some(0xabcdef));
-    assert_eq!(screen.cells[1].fg, Some(0x010203));
+    assert_eq!(screen.rows[0][0].fg, Some(0x123456));
+    assert_eq!(screen.rows[0][0].bg, Some(0xabcdef));
+    assert_eq!(screen.rows[0][1].fg, Some(0x010203));
     let replies = String::from_utf8(em.feed(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07")).unwrap();
     for rgb in ["1111/2222/3333", "4444/5555/6666", "1212/3434/5656"] {
         assert!(replies.contains(rgb), "{replies:?}");
     }
     em.feed(b"\x1b]4;1;rgb:ff/00/00\x07");
     em.set_appearance(&style);
-    assert_eq!(em.term.snapshot().cells[0].fg, Some(0xff0000));
+    assert_eq!(em.term.snapshot().rows[0][0].fg, Some(0xff0000));
     em.feed(b"\x1b]104;1\x07");
-    assert_eq!(em.term.snapshot().cells[0].fg, Some(0x123456));
+    assert_eq!(em.term.snapshot().rows[0][0].fg, Some(0x123456));
     em.set_appearance(&original);
-    assert_eq!(em.term.snapshot().cells[0].fg, before);
+    assert_eq!(em.term.snapshot().rows[0][0].fg, before);
 }
