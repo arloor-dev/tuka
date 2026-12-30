@@ -106,12 +106,21 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
   - 使用 Buildx 推送镜像的脚本统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（默认 `type=registry,mode=max`；`tukad` 配合 BuildKit cache mount 默认使用 `CACHE_MODE=inline` 避免双倍上传）。
 - **服务镜像与部署脚本**：
   - Android BFF：[`android-bff/deploy.sh`](android-bff/deploy.sh) → `quay.io/arloor/app:tuka-android-bff` → 更新 `root@ttl.arloor.com:/opt/tuka-stack/compose.yaml` 的 `android-bff` 服务（`RN_RELEASE_REPO_NAME=tuka`）
-  - Android 正式发版：`npm run release:apk` → 递增 `android/version.properties` 的 `versionCode`（`versionName` 来自 `desktop/Cargo.toml`）→ 构建 `assembleProdRelease` → 打 tag `vX.Y.Z+android.code.N` 并推送至 `arloor-dev/tuka` → 创建 GitHub Release 上传 `release.apk`
-  - Desktop 自包含打包：`./scripts/bundle-macos.sh` / `.\scripts\bundle-windows.ps1`
-  - 三端 SemVer 共用 `desktop/Cargo.toml`。标签为 `vX.Y.Z+macos`、`vX.Y.Z+windows`、`vX.Y.Z+android.code.N`。桌面端默认补发当前版本的缺失平台标签，`--bump` 或 `--version` 可更新共享版本；Android 默认只递增 `versionCode`，用 `--bump-version` 同时递增共享版本。macOS 通过本机 `npm run release:macos` 打包签名并调用 `gh release` 发布，不走 GitHub Actions（workflow 已禁用为 `.github/workflows/release-macos.yml.disabled`）。Windows 仅通过本机 `npm run release:windows` 用 Inno Setup 生成安装包并发布，不走 GitHub Actions
+- **客户端打包与发布**（GitHub：`arloor-dev/tuka`）：
+  - Desktop 自包含打包：`./scripts/bundle-macos.sh` / `.\scripts\bundle-windows.ps1`。发布在对应系统本机执行 `npm run release:macos`（签名）或 `npm run release:windows`（Inno Setup），不走 GitHub Actions。
+  - Android：`npm run release:apk` 每次递增 `android/version.properties` 的 `versionCode`，构建 `assembleProdRelease` 并上传 `release.apk`。两通道共用包名、签名和全局递增的 `versionCode`。
 - **Argo CD / GitOps（`../settings`）**：
   - 修改 `../settings/k3s/` 前必须先 `git -C ../settings pull --ff-only`，修改后必须提交并推送到 GitHub。
   - 云端 `tuka-agent` 已移除；独立股票站 `web`（`arloor/stock-vite`）、`android-bff` 统一由 `root@ttl.arloor.com` Docker Compose 托管。
+
+### 稳定版与 Alpha 双通道
+
+三端共享 `desktop/Cargo.toml` 的 `[package].version`，仅允许 `X.Y.Z` 和 `X.Y.Z-alpha.N`（N 从 1 起，无前导零）。按平台独立打 Tag：`v<版本>+macos`、`v<版本>+windows`、`v<版本>+android.code.<versionCode>`。规则见 [`scripts/release-version.cjs`](scripts/release-version.cjs)，[命令示例](docs/deployment.md#33-android-与桌面端的更新通道)。
+
+- **先区分跟发、推进和转正**。发版前同步标签，用 `--dry-run` 核对目标版本和平台。每轮只在首发平台传版本参数，其他平台同步该提交后不传版本参数。桌面端默认只补缺失标签，Android 默认只递增 `versionCode`。**跟发 Alpha 不要再传 `--alpha`**。
+- `--alpha` 从稳定版开启下一 patch 的 `alpha.1`，已有 Alpha 则递增 N。`--stable` 仅用于将当前 Alpha 转正。`--bump patch|minor|major` 在稳定版可单用，在 Alpha 上必须配合 `--alpha` 开启新系列。Android 兼容 `--bump-version`；`--version` 单独指定完整版本，不得倒退。
+- Alpha 使用 `--prerelease --latest=false`，仅 Android 稳定版设置 `--latest`。转正另建包、Tag 和 Release。发布说明以同平台上一条稳定版 Tag（正式版）或上一条可用 Tag（Alpha）为起点。
+- **更新检查**：稳定通道只收正式版，Alpha 两者都收。首次按安装版本初始化，之后以本机选择为准，转正不退出 Alpha。切换即重查，不降级。Android BFF 缺省 `channel` 只返回稳定版。桌面端按 SemVer、Android 按 `versionCode` 判新；跳过草稿、未知预发布类型、预发布标志与 Tag 冲突或缺包的版本。
 
 ---
 
