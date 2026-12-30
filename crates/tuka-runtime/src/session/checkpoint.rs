@@ -93,23 +93,12 @@ impl Session {
             .find(|e| &e.id == id)
     }
 
-    /// The snapshot for an unfinished turn is the generation at its input,
-    /// even if that run already published a foreground summary.
+    /// Workspace generation bound to the prefix, reconstructed on replay.
+    /// Imported checkpoints use the initial workspace.v1 document.
     pub fn snapshot_marker(&self) -> &str {
-        let end = if self.prefix.is_some() {
-            self.entries
-                .iter()
-                .rposition(|e| matches!(e.change, Change::User { .. }))
-                .unwrap_or_default()
-        } else {
-            self.entries.len()
-        };
-        self.entries[..end]
-            .iter()
-            .rev()
-            // Imported history owns the initial workspace.v1 document,
-            // including its public ADK compaction marker.
-            .find(|e| matches!(e.change, Change::Summary { .. }))
+        self.workspace_summary
+            .and_then(|i| self.entries.get(i))
+            .filter(|e| matches!(e.change, Change::Summary { .. }))
             .map_or("", |e| e.id.0.as_str())
     }
     pub fn saved_snapshot(&self, source: SnapshotSource) -> bool {

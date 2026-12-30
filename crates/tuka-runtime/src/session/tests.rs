@@ -20,6 +20,7 @@ fn compare_reopened(live: &Session) {
     assert!(live.recovery().unwrap() == reopened.recovery().unwrap());
     assert!(live.deferred == reopened.deferred);
     assert_eq!(live.prefix(), reopened.prefix());
+    assert_eq!(live.snapshot_marker(), reopened.snapshot_marker());
     assert_eq!(live.declarations(), reopened.declarations());
     assert_eq!(live.through(), reopened.through());
     assert_eq!(
@@ -62,6 +63,88 @@ fn compare_reopened(live: &Session) {
             );
         }
     }
+}
+
+#[test]
+fn a_fork_advances_its_workspace_only_on_its_own_compaction() {
+    let mut parent = Session::new(Scope {
+        app: "agent".into(),
+        user: "user".into(),
+        session: "parent".into(),
+        agent: "agent".into(),
+    })
+    .unwrap();
+    let input = |steered| Change::User {
+        model: "mock".into(),
+        message: user_message("input"),
+        origin: Origin {
+            steered,
+            ..Default::default()
+        },
+        prefix: "prefix".into(),
+        declarations: "tools".into(),
+        frozen: None,
+        snapshots: vec![],
+    };
+    let summary = |through, live_head| Change::Summary {
+        through,
+        live_head,
+        idle: None,
+        budget_before: None,
+        budget_after: None,
+        event_count: through,
+        message: user_message("summary"),
+        usage: Usage::default(),
+    };
+    let answer = || Change::Model {
+        context: vec![],
+        message: Message {
+            role: Role::Assistant,
+            blocks: vec![Content::Text("done".into()).into()],
+        },
+        finish: Finish::Answer,
+        usage: Usage::default(),
+    };
+    let first = RunId("first".into());
+    parent.append(&first, input(false)).unwrap();
+    parent.append(&first, answer()).unwrap();
+    let a = parent
+        .append(&RunId("manual".into()), summary(2, None))
+        .unwrap()
+        .id
+        .clone();
+    let run = RunId("live".into());
+    parent.append(&run, input(false)).unwrap();
+    let head = parent.append(&run, input(true)).unwrap().id.clone();
+    let b = parent
+        .append(&run, summary(5, Some(head)))
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(parent.snapshot_marker(), a.0);
+    let mut child = parent.fork("during").unwrap();
+    parent.append(&run, input(true)).unwrap();
+    assert_eq!(parent.snapshot_marker(), a.0);
+    parent.append(&run, answer()).unwrap();
+    assert_eq!(parent.snapshot_marker(), b.0);
+    assert_eq!(parent.fork("after").unwrap().snapshot_marker(), b.0);
+
+    let own = RunId("child".into());
+    child.append(&own, input(false)).unwrap();
+    child.append(&own, answer()).unwrap();
+    assert_eq!(child.snapshot_marker(), a.0);
+    compare_reopened(&child);
+    let next = RunId("next".into());
+    let head = child.append(&next, input(false)).unwrap().id.clone();
+    let c = child
+        .append(&next, summary(child.revision(), Some(head)))
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(child.snapshot_marker(), a.0);
+    child.append(&next, answer()).unwrap();
+    assert_eq!(child.snapshot_marker(), c.0);
+    compare_reopened(&child);
 }
 
 #[test]

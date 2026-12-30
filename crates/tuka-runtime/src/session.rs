@@ -312,6 +312,9 @@ pub struct Session {
     context_records: Vec<usize>,
     journal: Option<Arc<dyn Journal>>,
     summary: Option<usize>,
+    // The checkpoint eligible for workspace binding, not necessarily the
+    // newest checkpoint used to project the conversation.
+    workspace_summary: Option<usize>,
     prefix: Option<String>,
     declarations: Option<String>,
     stale: bool,
@@ -332,6 +335,7 @@ impl Session {
             context_records: vec![],
             journal: None,
             summary: None,
+            workspace_summary: None,
             prefix: None,
             declarations: None,
             stale: false,

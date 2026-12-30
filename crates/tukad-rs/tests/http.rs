@@ -2401,6 +2401,133 @@ cp "$HOME/pixel.png" "$7"
     assert!(!list[5]["input"].to_string().contains("driver-log"));
 }
 #[tokio::test]
+async fn side_chat_keeps_its_frozen_workspace_across_a_live_parent_checkpoint() {
+    let held = Arc::new(tokio::sync::Notify::new());
+    let waiting = held.clone();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let waiting = waiting.clone();
+            async move {
+                let input = body["input"].to_string();
+                let text = if input.contains("branch-input") {
+                    assert!(input.contains("parent-checkpoint"));
+                    assert!(input.contains("original-workspace"));
+                    assert!(!input.contains("changed-workspace"));
+                    "branch-answer"
+                } else if input.contains("parent-checkpoint") {
+                    // The summary is durable, but its owner has not finished the turn.
+                    waiting.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                } else if input.contains("function_call_output") {
+                    "parent-checkpoint"
+                } else {
+                    return Json(
+                        json!({"status":"completed","output":[{"type":"function_call",
+                    "name":"Read","call_id":"read","arguments":"{\"path\":\"task.txt\"}"}]}),
+                    );
+                };
+                Json(
+                    json!({"status":"completed","output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]}]}),
+                )
+            }
+        }),
+    );
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", socket.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("task.txt"), "fixture").unwrap();
+    std::fs::write(project.join("AGENTS.md"), "original-workspace").unwrap();
+    let (host, url, _) = start(tmp.path(), &base, &["--trigger-ratio", "0.001"]).await;
+    let timeout = Duration::from_secs(10);
+    let c = Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .unwrap();
+    let parent = c.post(format!("{url}/submissions")).bearer_auth(TOKEN)
+        .json(&json!({"message":"parent-input","operationId":"parent","issuedAt":now_ms(),"historyEpoch":0}))
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    tokio::time::timeout(timeout, held.notified())
+        .await
+        .unwrap();
+    let path = format!("{url}/sessions/{}", parent["sessionId"].as_str().unwrap());
+    let active = get_json(&c, format!("{path}/run-state")).await;
+    assert!(active["active"]["runId"].is_string());
+    let fork = c
+        .post(format!("{path}/side-chats"))
+        .bearer_auth(TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let sid = fork["sideChat"]["id"].as_str().unwrap();
+    let send = |url: &str, n: u32| {
+        let req = c
+            .post(format!("{url}/run_sse"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"sessionId":sid,"message":format!("branch-input-{n}")}));
+        async move {
+            let body = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(body.contains("branch-answer"), "{body}");
+            assert_eq!(last_frame(&body, "done")["status"], "completed");
+        }
+    };
+    send(&url, 1).await;
+    assert_eq!(
+        get_json(&c, format!("{path}/run-state")).await["active"]["runId"],
+        active["active"]["runId"]
+    );
+    c.post(format!("{path}/cancel"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    stop(host).await;
+    std::fs::write(project.join("AGENTS.md"), "changed-workspace").unwrap();
+    let (host, url, _) = start(tmp.path(), &base, &[]).await;
+    send(&url, 2).await;
+    send(&url, 3).await;
+    let state = get_json(&c, format!("{url}/sessions/{sid}/run-state")).await;
+    assert_eq!(state["queue"], json!([]));
+    assert!(state["lastRunError"].is_null());
+    let history = get_json(&c, format!("{url}/sessions/{sid}")).await;
+    let inputs: Vec<_> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["author"] == "user")
+        .map(|e| e["parts"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        inputs,
+        ["branch-input-1", "branch-input-2", "branch-input-3"]
+    );
+    stop(host).await;
+    provider.abort();
+}
+
+#[tokio::test]
 async fn side_chat_forks_a_closed_batch_without_the_parent_question() {
     let log = Requests::default();
     let app = Router::new()

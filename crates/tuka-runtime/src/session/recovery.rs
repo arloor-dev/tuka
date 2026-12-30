@@ -142,6 +142,12 @@ impl Session {
         {
             self.prefix = None;
         }
+        // Advance the workspace only when the frozen prefix is released.
+        // A fork can inherit a live summary without ever seeing its owner's
+        // final answer. Neither a child input nor a steer releases that prefix.
+        if self.prefix.is_none() {
+            self.workspace_summary = self.summary;
+        }
         let pos = self.entries.len();
         if entry.is_input() {
             self.runs.insert(entry.run.clone(), pos);
