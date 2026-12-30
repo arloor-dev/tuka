@@ -19,7 +19,6 @@ HARDENED_RUNTIME="${TUKA_CODESIGN_HARDENED_RUNTIME:-0}"
 APP_VERSION=""
 APP_BUILD_NUMBER="1"
 OUTPUT_DMG=""
-OUTPUT_ZIP=""
 
 read_cargo_version() {
   awk -F'"' '
@@ -66,24 +65,16 @@ while [ "$#" -gt 0 ]; do
       fi
       OUTPUT_DMG="$1"
       ;;
-    --output-zip)
-      shift
-      if [ "$#" -eq 0 ]; then
-        echo "Missing argument for --output-zip" >&2
-        exit 1
-      fi
-      OUTPUT_ZIP="$1"
-      ;;
     --no-identity-pin)
       SKIP_IDENTITY_PIN=1
       ;;
     -h|--help)
-      echo "Usage: $0 [--install] [--install-dir <dir>] [--version <X.Y.Z>] [--build-number <N>] [--output-dmg <path>] [--output-zip <path>] [--no-identity-pin]"
+      echo "Usage: $0 [--install] [--install-dir <dir>] [--version <X.Y.Z>] [--build-number <N>] [--output-dmg <path>] [--no-identity-pin]"
       exit 0
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--install] [--install-dir <dir>] [--version <X.Y.Z>] [--build-number <N>] [--output-dmg <path>] [--output-zip <path>] [--no-identity-pin]" >&2
+      echo "Usage: $0 [--install] [--install-dir <dir>] [--version <X.Y.Z>] [--build-number <N>] [--output-dmg <path>] [--no-identity-pin]" >&2
       exit 1
       ;;
   esac
@@ -433,13 +424,6 @@ if [ "${TUKA_SKIP_LSREGISTER:-0}" != "1" ]; then
 fi
 
 echo "Done! Bundle created at: $APP_DIR"
-
-if [ -n "$OUTPUT_ZIP" ]; then
-  mkdir -p "$(dirname "$OUTPUT_ZIP")"
-  rm -f "$OUTPUT_ZIP"
-  echo "Creating ZIP archive: $OUTPUT_ZIP"
-  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$OUTPUT_ZIP"
-fi
 
 if [ -n "$OUTPUT_DMG" ]; then
   mkdir -p "$(dirname "$OUTPUT_DMG")"

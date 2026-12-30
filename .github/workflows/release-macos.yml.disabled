@@ -99,7 +99,6 @@ jobs:
           ARCH_NAME="$(uname -m)"
           RELEASE_DIR="dist/release"
           DMG_NAME="Tuka-v${APP_VERSION}-macos-${ARCH_NAME}.dmg"
-          ZIP_NAME="Tuka-v${APP_VERSION}-macos-${ARCH_NAME}.zip"
 
           {
             echo "tag_name=${TAG_NAME}"
@@ -110,9 +109,7 @@ jobs:
             echo "should_publish=${SHOULD_PUBLISH}"
             echo "release_dir=${RELEASE_DIR}"
             echo "dmg_name=${DMG_NAME}"
-            echo "zip_name=${ZIP_NAME}"
             echo "dmg_path=${RELEASE_DIR}/${DMG_NAME}"
-            echo "zip_path=${RELEASE_DIR}/${ZIP_NAME}"
           } >> "$GITHUB_OUTPUT"
 
           echo "Resolved macOS release: tag=${TAG_NAME}, version=${APP_VERSION}, build=${RUN_NUMBER}, arch=${ARCH_NAME}, publish=${SHOULD_PUBLISH}"
@@ -184,13 +181,12 @@ jobs:
 
           echo "Using login keychain identity ${SIGN_SHA1} (mode=${SIGNING_MODE})"
 
-      - name: Build and package Tuka.app (.dmg + .zip)
+      - name: Build and package Tuka.app (.dmg)
         env:
           TMPDIR: /private/tmp
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
-          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
         run: |
           set -euo pipefail
           chmod +x scripts/bundle-macos.sh
@@ -198,8 +194,7 @@ jobs:
             --no-identity-pin \
             --version "$APP_VERSION" \
             --build-number "$BUILD_NUMBER" \
-            --output-dmg "$DMG_PATH" \
-            --output-zip "$ZIP_PATH"
+            --output-dmg "$DMG_PATH"
 
       - name: Notarize DMG (optional, Apple Developer ID only)
         id: notarize
@@ -229,12 +224,11 @@ jobs:
         env:
           RELEASE_DIR: ${{ steps.meta.outputs.release_dir }}
           DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
-          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
         run: |
           set -euo pipefail
           (
             cd "$RELEASE_DIR"
-            shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
+            shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -242,7 +236,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: tuka-macos-${{ steps.meta.outputs.app_version }}-${{ steps.meta.outputs.arch }}
-          path: ${{ steps.meta.outputs.release_dir }}/*
+          path: |
+            ${{ steps.meta.outputs.dmg_path }}
+            ${{ steps.meta.outputs.release_dir }}/SHA256SUMS.txt
           retention-days: 14
 
       - name: Publish GitHub Release
@@ -257,7 +253,6 @@ jobs:
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           RELEASE_DIR: ${{ steps.meta.outputs.release_dir }}
           DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
-          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           NOTARIZED: ${{ steps.notarize.outputs.notarized || 'false' }}
           RELEASE_NOTES: ${{ inputs.release_notes || vars.MACOS_RELEASE_NOTES || '' }}
@@ -270,7 +265,6 @@ jobs:
             echo ""
             echo "### 安装包（Apple Silicon \`${ARCH}\`）"
             echo "- \`${DMG_NAME}\`：双击打开后将 \`Tuka.app\` 拖入 \`Applications\`。"
-            echo "- \`${ZIP_NAME}\`：免挂载压缩包，解压后可将 \`Tuka.app\` 移至 \`/Applications\`。"
             echo ""
             if [ "$NOTARIZED" != "true" ]; then
               echo "> **签名提示**：当前构建未经过 Apple 公证（签名模式：\`${SIGNING_MODE}\`）。首次打开若被 macOS Gatekeeper 拦截，请在弹窗点「完成」后前往「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键 \`Tuka.app\` 选择「打开」）。成功启动后 Tuka 会自动清除隔离属性，之后可直接双击。若仍无法打开，再在终端执行："
@@ -310,7 +304,6 @@ jobs:
             echo "Release ${TAG_NAME} already exists; uploading assets with --clobber and updating notes..."
             gh release upload "$TAG_NAME" \
               "${RELEASE_DIR}/${DMG_NAME}" \
-              "${RELEASE_DIR}/${ZIP_NAME}" \
               "${RELEASE_DIR}/SHA256SUMS.txt" \
               --clobber
             gh release edit "$TAG_NAME" \
@@ -320,7 +313,6 @@ jobs:
             CREATE_ARGS=(
               release create "$TAG_NAME"
               "${RELEASE_DIR}/${DMG_NAME}"
-              "${RELEASE_DIR}/${ZIP_NAME}"
               "${RELEASE_DIR}/SHA256SUMS.txt"
               --title "Tuka macOS v${APP_VERSION}"
               --notes-file "$NOTES_FILE"

@@ -50,7 +50,7 @@ Behavior:
   - Version changes update desktop/Cargo.toml and desktop/Cargo.lock, then builds and tags.
     Release the other platforms at the current number first if that number should ship there.
   - Builds and signs Tuka.app locally via scripts/bundle-macos.sh (no GitHub Actions),
-    producing dist/release/Tuka-v<version>-macos-<arch>.dmg, .zip, and SHA256SUMS.txt.
+    producing dist/release/Tuka-v<version>-macos-<arch>.dmg and SHA256SUMS.txt.
   - Pushes the commit/tag and publishes a GitHub Release with gh.
     The release is not marked latest, so it does not replace the Android release.
 
@@ -64,7 +64,7 @@ Options:
   --notes-file <path>    Read optional custom Markdown release notes from file
   --remote <name>        Git remote name (default: origin)
   --allow-dirty          Allow a dirty working tree (not recommended)
-  --skip-build           Reuse existing dist/release .dmg and .zip for target version
+  --skip-build           Reuse the existing dist/release .dmg for target version
   --skip-release         Skip gh release create (still tags and pushes unless --no-push)
   --no-push              Build, commit, and tag locally without pushing or publishing
   --dry-run              Print planned actions without writing files or running mutations
@@ -369,7 +369,7 @@ function sha256File(filePath) {
   return hash.digest("hex");
 }
 
-function buildBundle({ version, buildNumber, dmgPath, zipPath }) {
+function buildBundle({ version, buildNumber, dmgPath }) {
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
   log(`Building and packaging macOS bundle ${version} (build ${buildNumber})...`);
   run(
@@ -382,8 +382,6 @@ function buildBundle({ version, buildNumber, dmgPath, zipPath }) {
       buildNumber,
       "--output-dmg",
       dmgPath,
-      "--output-zip",
-      zipPath,
     ],
     {
       env: {
@@ -396,9 +394,6 @@ function buildBundle({ version, buildNumber, dmgPath, zipPath }) {
   if (!fs.existsSync(dmgPath)) {
     fail(`Bundle finished but DMG is missing: ${dmgPath}`);
   }
-  if (!fs.existsSync(zipPath)) {
-    fail(`Bundle finished but ZIP is missing: ${zipPath}`);
-  }
 
   const plistPath = path.join(APP_DIR, "Contents", "Info.plist");
   const plistText = fs.readFileSync(plistPath, "utf8");
@@ -408,15 +403,13 @@ function buildBundle({ version, buildNumber, dmgPath, zipPath }) {
   }
 }
 
-function writeChecksums({ dmgName, dmgPath, zipName, zipPath }) {
+function writeChecksums({ dmgName, dmgPath }) {
   const dmgDigest = sha256File(dmgPath);
-  const zipDigest = sha256File(zipPath);
   const sumsPath = path.join(RELEASE_DIR, "SHA256SUMS.txt");
-  const content = `${dmgDigest}  ${dmgName}\n${zipDigest}  ${zipName}\n`;
+  const content = `${dmgDigest}  ${dmgName}\n`;
   fs.writeFileSync(sumsPath, content, "utf8");
   log(`SHA-256 ${dmgDigest}  ${dmgName}`);
-  log(`SHA-256 ${zipDigest}  ${zipName}`);
-  return { sumsPath, dmgDigest, zipDigest, sumsContent: content.trimEnd() };
+  return { sumsPath, sumsContent: content.trimEnd() };
 }
 
 function commitSubject(tagName) {
@@ -432,7 +425,6 @@ function buildReleaseNotes({
   arch,
   archLabel,
   dmgName,
-  zipName,
   sumsContent,
   signingMode,
   customNotes,
@@ -444,7 +436,7 @@ function buildReleaseNotes({
     "",
     `### 安装包（${archLabel} \`${arch}\`）`,
     `- \`${dmgName}\`：双击打开后将 \`Tuka.app\` 拖入 \`Applications\`。`,
-    `- \`${zipName}\`：免挂载压缩包，解压后可将 \`Tuka.app\` 移至 \`/Applications\`。`,
+    "- 若旧版检查不到本次更新，请退出 Tuka，用此 DMG 覆盖安装一次；之后可恢复应用内更新。",
     "",
     `> **签名提示**：当前构建未经过 Apple 公证（签名模式：\`${signingMode}\`）。首次打开若被 macOS Gatekeeper 拦截，请在弹窗点「完成」后前往「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键 \`Tuka.app\` 选择「打开」）。成功启动后 Tuka 会自动清除隔离属性，之后可直接双击。若仍无法打开，再在终端执行：`,
     "> ```bash",
@@ -525,16 +517,14 @@ function main() {
   const versionChanged = nextVersion !== currentVersion;
   const buildNumber = args.buildNumber || defaultBuildNumber(versionChanged);
   const dmgName = `Tuka-v${nextVersion}-macos-${arch}.dmg`;
-  const zipName = `Tuka-v${nextVersion}-macos-${arch}.zip`;
   const dmgPath = path.join(RELEASE_DIR, dmgName);
-  const zipPath = path.join(RELEASE_DIR, zipName);
   const signingMode = args.dryRun ? "not checked" : detectSigningMode();
   const publish = !args.skipRelease && !args.noPush;
 
   log(`Current desktop version: ${currentVersion}`);
   log(`Target macOS release version: ${nextVersion} (build ${buildNumber})`);
   log(`Git tag: ${tagName}`);
-  log(`Artifacts: dist/release/${dmgName}, dist/release/${zipName}`);
+  log(`Artifacts: dist/release/${dmgName}, dist/release/SHA256SUMS.txt`);
   log(`Signing mode: ${signingMode}`);
   log(`Update Cargo.toml/Cargo.lock: ${versionChanged ? "yes" : "no (already matches)"}`);
   if (
@@ -592,12 +582,12 @@ function main() {
   }
 
   if (args.skipBuild) {
-    if (!fs.existsSync(dmgPath) || !fs.existsSync(zipPath)) {
-      fail(`--skip-build requires existing artifacts at ${dmgPath} and ${zipPath}`);
+    if (!fs.existsSync(dmgPath)) {
+      fail(`--skip-build requires an existing DMG at ${dmgPath}`);
     }
-    log(`Reusing existing artifacts: ${dmgName}, ${zipName}`);
+    log(`Reusing existing DMG: ${dmgName}`);
   } else {
-    buildBundle({ version: nextVersion, buildNumber, dmgPath, zipPath });
+    buildBundle({ version: nextVersion, buildNumber, dmgPath });
   }
 
   if (!args.allowDirty) {
@@ -610,7 +600,7 @@ function main() {
     }
   }
 
-  const checksums = writeChecksums({ dmgName, dmgPath, zipName, zipPath });
+  const checksums = writeChecksums({ dmgName, dmgPath });
 
   if (versionChanged) {
     run("git", ["add", "--", ...filesToStage]);
@@ -626,7 +616,7 @@ function main() {
     log("Skipped pushing and publishing (--no-push).");
     log(`  git push ${args.remote} HEAD && git push ${args.remote} ${tagName}`);
     log(
-      `  gh release create ${tagName} ${dmgPath} ${zipPath} ${checksums.sumsPath} --title "Tuka macOS v${nextVersion}" ${flags.join(" ")}`,
+      `  gh release create ${tagName} ${dmgPath} ${checksums.sumsPath} --title "Tuka macOS v${nextVersion}" ${flags.join(" ")}`,
     );
     return;
   }
@@ -648,7 +638,6 @@ function main() {
     arch,
     archLabel,
     dmgName,
-    zipName,
     sumsContent: checksums.sumsContent,
     signingMode,
     customNotes,
@@ -662,7 +651,6 @@ function main() {
       "create",
       tagName,
       dmgPath,
-      zipPath,
       checksums.sumsPath,
       "--title",
       `Tuka macOS v${nextVersion}`,

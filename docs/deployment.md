@@ -196,8 +196,8 @@ macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml)
 # macOS 本地打包并安装
 ./scripts/bundle-macos.sh --install
 
-# macOS 本地顺带输出 .dmg 与 .zip
-./scripts/bundle-macos.sh --version 0.1.8 --output-dmg dist/Tuka-v0.1.8-macos-arm64.dmg --output-zip dist/Tuka-v0.1.8-macos-arm64.zip
+# macOS 本地输出 DMG 安装包
+./scripts/bundle-macos.sh --version 0.1.8 --output-dmg dist/Tuka-v0.1.8-macos-arm64.dmg
 ```
 
 ```powershell
@@ -250,9 +250,9 @@ npm run release:macos -- --dry-run
 脚本 [`scripts/release-macos.mjs`](../scripts/release-macos.mjs) 会依次：
 
 1. 读取 `desktop/Cargo.toml` 的 `[package].version`；版本变化时在构建前同步更新 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`（失败自动回滚）；
-2. 调用 [`scripts/bundle-macos.sh`](../scripts/bundle-macos.sh) 构建并签名 `dist/Tuka.app`，打包输出 `dist/release/Tuka-vX.Y.Z-macos-<arch>.dmg`、`dist/release/Tuka-vX.Y.Z-macos-<arch>.zip`，并写入 `dist/release/SHA256SUMS.txt`；
+2. 调用 [`scripts/bundle-macos.sh`](../scripts/bundle-macos.sh) 构建并签名 `dist/Tuka.app`，打包输出 `dist/release/Tuka-vX.Y.Z-macos-<arch>.dmg`，并写入 `dist/release/SHA256SUMS.txt`；
 3. 版本有变化时提交 `chore(macos): release vX.Y.Z+macos`，创建 annotated tag 并推送到 `origin`；
-4. 调用 `gh release create` 上传 `.dmg`、`.zip` 与 `SHA256SUMS.txt`。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；Alpha 标记为 prerelease。
+4. 调用 `gh release create` 仅上传 `.dmg` 与 `SHA256SUMS.txt`。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；Alpha 标记为 prerelease。
 
 ---
 

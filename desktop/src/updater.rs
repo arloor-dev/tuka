@@ -1313,7 +1313,7 @@ fn select_platform_asset<'a>(
                 })
         }
         PlatformKind::MacOsArm64 => {
-            let exact = format!("Tuka-v{version}-macos-arm64.zip");
+            let exact = format!("Tuka-v{version}-macos-arm64.dmg");
             assets
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case(&exact))
@@ -1323,13 +1323,13 @@ fn select_platform_asset<'a>(
                     }
                     assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
-                        lower.contains("-macos-arm64") && lower.ends_with(".zip")
+                        lower.ends_with("-macos-arm64.dmg")
                     })
                 })
         }
         PlatformKind::MacOsX64 => {
-            let exact_x86_64 = format!("Tuka-v{version}-macos-x86_64.zip");
-            let exact_x64 = format!("Tuka-v{version}-macos-x64.zip");
+            let exact_x86_64 = format!("Tuka-v{version}-macos-x86_64.dmg");
+            let exact_x64 = format!("Tuka-v{version}-macos-x64.dmg");
             assets
                 .iter()
                 .find(|a| {
@@ -1342,8 +1342,7 @@ fn select_platform_asset<'a>(
                     }
                     assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
-                        (lower.contains("-macos-x86_64") || lower.contains("-macos-x64"))
-                            && lower.ends_with(".zip")
+                        lower.ends_with("-macos-x86_64.dmg") || lower.ends_with("-macos-x64.dmg")
                     })
                 })
         }
@@ -2126,13 +2125,13 @@ fn spawn_macos_installer(
     updates_dir: &Path,
     tag_name: &str,
     app_bundle: &Path,
-    zip_path: &Path,
+    dmg_path: &Path,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 
-    if !zip_path.is_file() {
-        return Err(anyhow!("更新压缩包不存在: {}", zip_path.display()));
+    if !dmg_path.is_file() {
+        return Err(anyhow!("更新磁盘映像不存在: {}", dmg_path.display()));
     }
     let target_parent = app_bundle
         .parent()
@@ -2149,30 +2148,8 @@ fn spawn_macos_installer(
     let _ = std::fs::remove_file(&probe);
 
     let tag_dir = updates_dir.join(sanitize_path_segment(tag_name));
-    let staged_dir = tag_dir.join("staged");
-    let _ = std::fs::remove_dir_all(&staged_dir);
-    std::fs::create_dir_all(&staged_dir)
-        .with_context(|| format!("创建解压暂存目录失败: {}", staged_dir.display()))?;
-
-    let unzip_status = Command::new("/usr/bin/ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(zip_path)
-        .arg(&staged_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("调用 ditto 解压更新包失败")?;
-    if !unzip_status.status.success() {
-        let stderr = String::from_utf8_lossy(&unzip_status.stderr);
-        return Err(anyhow!("解压 macOS 更新包失败: {}", stderr.trim()));
-    }
-
-    let staged_app = find_staged_macos_app(&staged_dir)
-        .ok_or_else(|| anyhow!("更新包中未找到有效的 Tuka.app 应用包"))?;
-
-    // Best-effort clear quarantine xattr on the freshly extracted app bundle.
+    let staged_dir = stage_macos_update(dmg_path, &tag_dir)?;
+    let staged_app = staged_dir.path().join("Tuka.app");
     let _ = clear_macos_quarantine_xattr(&staged_app);
 
     let script_path = updates_dir.join("apply-update.sh");
@@ -2210,31 +2187,38 @@ fn spawn_macos_installer(
         .spawn()
         .context("拉起后台更新替换脚本失败")?;
 
+    // The detached installer now owns this directory and removes tag_dir after installation.
+    let _ = staged_dir.keep();
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn find_staged_macos_app(staged_dir: &Path) -> Option<PathBuf> {
-    let direct = staged_dir.join("Tuka.app");
-    if direct.join("Contents").join("Info.plist").is_file()
-        && direct.join("Contents").join("MacOS").join("tuka").is_file()
-    {
-        return Some(direct);
+#[cfg(target_os = "macos")]
+fn stage_macos_update(dmg: &Path, tag_dir: &Path) -> Result<tempfile::TempDir> {
+    use std::process::{Command, Stdio};
+
+    std::fs::create_dir_all(tag_dir).context("创建更新缓存目录失败")?;
+    let staged = tempfile::Builder::new()
+        .prefix("staged-")
+        .tempdir_in(tag_dir)
+        .context("创建更新暂存目录失败")?;
+    let copy = Command::new("/bin/sh")
+        .args([
+            "-c",
+            include_str!("../macos/stage-update.sh"),
+            "stage-update",
+        ])
+        .arg(dmg)
+        .arg(staged.path().join("Tuka.app"))
+        .stdin(Stdio::null())
+        .output()
+        .context("无法启动 DMG 更新暂存脚本")?;
+    if !copy.status.success() {
+        return Err(anyhow!(
+            "暂存 macOS 更新失败: {}",
+            String::from_utf8_lossy(&copy.stderr).trim()
+        ));
     }
-    let entries = std::fs::read_dir(staged_dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-            && p.join("Contents").join("Info.plist").is_file()
-            && p.join("Contents").join("MacOS").join("tuka").is_file()
-        {
-            return Some(p);
-        }
-    }
-    None
+    Ok(staged)
 }
 
 /// Formats byte sizes cleanly for update progress display.
@@ -2431,8 +2415,8 @@ mod tests {
                 published_at: Some("2026-12-10T09:30:00Z".into()),
                 assets: vec![
                     GitHubAsset {
-                        name: "Tuka-v0.1.10-macos-arm64.zip".into(),
-                        browser_download_url: "https://example.com/Tuka-v0.1.10-macos-arm64.zip"
+                        name: "Tuka-v0.1.10-macos-arm64.dmg".into(),
+                        browser_download_url: "https://example.com/Tuka-v0.1.10-macos-arm64.dmg"
                             .into(),
                         size: 51_000_000,
                         digest: Some(format!("sha256:{}", "b".repeat(64))),
@@ -2493,13 +2477,13 @@ mod tests {
         assert_eq!(win.asset_name, "Tuka-Setup-0.1.10-windows-x64.exe");
         assert_eq!(win.expected_sha256.as_deref(), Some("c".repeat(64).as_str()));
 
-        // macOS arm64 picks the .zip asset, not .dmg
+        // DMG-only macOS releases work without a ZIP companion.
         let (mac_ver, mac) = select_latest_release(&releases, channel, PlatformKind::MacOsArm64)
             .expect("mac update");
         assert_eq!(mac_ver, Version::parse("0.1.10").unwrap());
         assert_eq!(mac.tag_name, "v0.1.10+macos");
         assert_eq!(mac.version, "0.1.10");
-        assert_eq!(mac.asset_name, "Tuka-v0.1.10-macos-arm64.zip");
+        assert_eq!(mac.asset_name, "Tuka-v0.1.10-macos-arm64.dmg");
 
         // Releases lacking the matching CPU arch asset are skipped cleanly.
         assert!(
@@ -2514,6 +2498,82 @@ mod tests {
                 .cmp_precedence(&Version::parse("0.1.10-alpha.3").unwrap())
                 .is_gt()
         );
+    }
+
+    #[test]
+    fn macos_selects_only_matching_dmg_assets() {
+        let assets: Vec<GitHubAsset> = [
+            "Tuka-v1.2.3-macos-arm64.zip",
+            "Tuka-v1.2.3-macos-x86_64.dmg",
+            "Tuka-v1.2.3-macos-x64.dmg",
+            "Tuka-v1.2.3-macos-arm64.dmg",
+        ]
+        .map(|name| GitHubAsset {
+            name: name.into(),
+            browser_download_url: String::new(),
+            size: 1,
+            digest: None,
+        })
+        .into();
+        for legacy in [false, true] {
+            let arm =
+                |assets| select_platform_asset(assets, "1.2.3", PlatformKind::MacOsArm64, legacy);
+            let intel =
+                |assets| select_platform_asset(assets, "1.2.3", PlatformKind::MacOsX64, legacy);
+            assert!(arm(&assets[..3]).is_none());
+            assert_eq!(arm(&assets).unwrap().name, assets[3].name);
+            assert_eq!(intel(&assets).unwrap().name, assets[1].name);
+            assert_eq!(intel(&assets[2..]).unwrap().name, assets[2].name);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stages_app_from_dmg_and_rejects_invalid_bundle() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("source volume");
+        let exe = volume.join("Tuka.app/Contents/MacOS/tuka");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "test executable").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(volume.join("Tuka.app/Contents/Info.plist"), "<plist/>").unwrap();
+        symlink("/Applications", volume.join("Applications")).unwrap();
+        let cache = temp.path().join("update cache");
+        for valid in [true, false] {
+            let dmg = temp.path().join(format!("update {valid}.dmg"));
+            if !valid {
+                std::fs::remove_file(&exe).unwrap();
+            }
+            let image = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["create", "-fs", "HFS+", "-srcfolder"])
+                .arg(&volume)
+                .arg(&dmg)
+                .output()
+                .unwrap();
+            assert!(
+                image.status.success(),
+                "{}",
+                String::from_utf8_lossy(&image.stderr)
+            );
+            let staged = stage_macos_update(&dmg, &cache);
+            if valid {
+                let staged = staged.unwrap();
+                assert_eq!(
+                    std::fs::read(staged.path().join("Tuka.app/Contents/MacOS/tuka")).unwrap(),
+                    b"test executable"
+                );
+                assert!(!staged.path().join("Applications").exists());
+            } else {
+                assert!(
+                    staged
+                        .unwrap_err()
+                        .to_string()
+                        .contains("DMG 中未找到有效的 Tuka.app")
+                );
+            }
+            assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        }
     }
 
     fn windows_release(version: &str, prerelease: bool) -> serde_json::Value {
@@ -2612,7 +2672,7 @@ mod tests {
         let digest = "f7333ae8adaadd90eb50d39f2047ce8f18d6126ef2ec82ce196bc159d7f7e054";
         let sums = format!(
             "# comment\n\
-             d3216d11441980b820ce4d07c41d76daf630f29cb1136af7858802cfb8edfc68  Tuka-v0.1.8-macos-arm64.zip\n\
+             d3216d11441980b820ce4d07c41d76daf630f29cb1136af7858802cfb8edfc68  Tuka-v0.1.8-macos-arm64.dmg\n\
              {digest}  *./Tuka-Setup-0.1.8-windows-x64.exe\n"
         );
         assert_eq!(
@@ -2620,7 +2680,7 @@ mod tests {
             Some(digest)
         );
         assert_eq!(
-            parse_sha256sums(&sums, "Tuka-v0.1.8-macos-arm64.zip").as_deref(),
+            parse_sha256sums(&sums, "Tuka-v0.1.8-macos-arm64.dmg").as_deref(),
             Some("d3216d11441980b820ce4d07c41d76daf630f29cb1136af7858802cfb8edfc68")
         );
         assert!(parse_sha256sums(&sums, "missing.exe").is_none());
@@ -2662,7 +2722,6 @@ mod tests {
                 exe_path: macos_exe.clone(),
             }
         );
-        assert_eq!(find_staged_macos_app(&temp), Some(app_dir));
 
         let unbundled_mac = temp.join("target").join("debug").join("tuka");
         assert!(
@@ -2701,7 +2760,7 @@ mod tests {
     #[test]
     fn update_sources_only_proxy_public_tuka_assets_and_preserve_encoded_tags() {
         use DownloadSource::*;
-        let url = "https://github.com/arloor-dev/tuka/releases/download/v0.1.24%2Bmacos/Tuka.zip";
+        let url = "https://github.com/arloor-dev/tuka/releases/download/v0.1.24%2Bmacos/Tuka.dmg";
         let routes = UpdateSettings::default()
             .download_source
             .candidates(GITHUB_RELEASES_API_URL, url);
