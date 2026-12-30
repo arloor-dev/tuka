@@ -4,7 +4,7 @@ use crate::{
     terminal::{self, Group, Manager, Session, Status},
     ui::terminal::{Command, TerminalSettings, View},
 };
-use gpui::{Bounds, Pixels, PromptLevel, canvas};
+use gpui::{Bounds, Pixels, PromptButton, PromptLevel, canvas};
 use std::cell::{Cell, RefCell};
 
 #[cfg(all(target_os = "macos", feature = "timeline-bench"))]
@@ -941,11 +941,13 @@ impl TukaApp {
                 s.name(),
                 s.cwd()
             )),
-            &["取消", "关闭终端"],
+            // Use PromptButton variants explicitly: string literals only recognize English
+            // "cancel", leaving Chinese "取消" with AppKit's default Return (\r) and accent color.
+            &[PromptButton::ok("关闭终端"), PromptButton::cancel("取消")],
             cx,
         );
         cx.spawn_in(w, async move |owner, cx| {
-            if choice.await == Ok(1) {
+            if choice.await == Ok(0) {
                 let _ = owner.update_in(cx, |t, w, cx| {
                     m.borrow_mut().close(id);
                     for (d, _) in t.terminal.drafts.values_mut() {
@@ -1586,13 +1588,13 @@ impl TukaApp {
                 PromptLevel::Warning,
                 "替换现有待输入内容？",
                 None,
-                &["取消", "替换"],
+                &[PromptButton::ok("替换"), PromptButton::cancel("取消")],
                 cx,
             );
             let source = self.terminal_source();
             let sid = sid.to_owned();
             cx.spawn_in(w, async move |owner, cx| {
-                if choice.await == Ok(1) {
+                if choice.await == Ok(0) {
                     let _ = owner.update_in(cx, |t, w, cx| {
                         if source == t.terminal_source() {
                             t.stage(&sid, payload, true, w, cx)
@@ -1890,13 +1892,13 @@ impl TukaApp {
                 PromptLevel::Warning,
                 "确认粘入多行文本？",
                 Some("请确认当前程序能安全接收括号粘贴。"),
-                &["取消", "粘入"],
+                &[PromptButton::ok("粘入"), PromptButton::cancel("取消")],
                 cx,
             )
         });
         cx.spawn_in(w, async move |owner, cx| {
             if let Some(confirm) = confirm
-                && confirm.await != Ok(1)
+                && confirm.await != Ok(0)
             {
                 return;
             }
