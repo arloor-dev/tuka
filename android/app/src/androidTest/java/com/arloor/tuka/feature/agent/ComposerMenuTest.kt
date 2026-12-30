@@ -1,5 +1,8 @@
 package com.arloor.tuka.feature.agent
 
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import androidx.compose.ui.platform.LocalView
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arloor.tuka.core.agent.AgentRepository
 import com.arloor.tuka.core.agent.TukaTargetStore
@@ -33,16 +36,22 @@ class ComposerMenuTest {
     private val plus get() = rule.onNodeWithTag("agent.attach")
     private val plan get() = rule.onNodeWithTag("agent.plan")
     private val input get() = rule.onNodeWithTag("agent.input")
+    private lateinit var host: View
     private var picked = ""
 
     private fun show(state: AgentUiState) = show { state }
 
-    private fun show(state: () -> AgentUiState) {
+    private fun show(
+        sideAction: (String, String, String) -> Unit = { _, _, _ -> },
+        state: () -> AgentUiState,
+    ) {
         rule.setContent {
+            host = LocalView.current
             TukaTheme {
                 AgentChatContent(
                     // Exercise chat, not the empty-target onboarding screen.
                     uiState = state().let { if (it.targets.isEmpty()) it.copy(targets = listOf(it.activeTarget)) else it },
+                    sideAction = sideAction,
                     onOpenDrawer = {}, onOpenTargetManager = {}, onRetryConnection = {},
                     onNewChat = {}, onConsumePendingPrompt = {}, onSend = { _, _ -> error("unexpected send") },
                     onStop = {},
@@ -76,7 +85,7 @@ class ComposerMenuTest {
         list.performScrollToKey("block:33:msg:a20")
         copy.performScrollTo().assertIsDisplayed()
         list.performScrollToKey("user:u1")
-        rule.onNodeWithText("问题 1").assertIsDisplayed()
+        rule.onNode(hasText("问题 1") and hasAnyAncestor(hasTestTag("agent.timeline"))).assertIsDisplayed()
     }
 
     @Test fun slicedTableCopiesAllRowsAndRestoresTheVisibleSliceAfterSwitching() {
@@ -154,6 +163,56 @@ class ComposerMenuTest {
         rule.runOnIdle { assertEquals("android-fixture-choice", submitted.single().customText) }
         runBlocking { repo.answerQuestion(pending.sessionId, pending.requestId, "answered", submitted) }
         store.deleteTarget(target.id)
+    }
+
+    @Test fun imeCommitsStayWithTheVisibleConversation() {
+        val main = AgentUiState(
+            activeSessionId = "main",
+            capabilities = TukaCapabilitiesResponse(
+                features = TukaCapabilitiesFeatures(sessionRunsV1 = true, sideChatsV1 = true),
+            ),
+        )
+        val sideDraft = AgentUiState(sideParent = "main")
+        val side = sideDraft.copy(activeSessionId = "side")
+        val other = AgentUiState(activeSessionId = "other")
+        val state = mutableStateOf(main)
+        show(sideAction = { action, _, _ ->
+            if (action == "new") state.value = sideDraft
+            if (action == "back") state.value = main
+        }) { state.value }
+
+        fun commit(text: String) {
+            input.performClick().assertIsFocused()
+            // Semantics text actions bypass the IME connection that can outlive a draft switch.
+            rule.runOnIdle {
+                val ime = checkNotNull(host.onCreateInputConnection(EditorInfo()))
+                ime.setComposingText("pin", 1)
+                ime.commitText(text, 1)
+            }
+        }
+
+        commit("主会话")
+        input.assertTextEquals("主会话")
+        // Switch while the modal sheet owns window focus, as in the actual side chat flow.
+        rule.onNodeWithTag("agent.side.list").performClick()
+        rule.waitUntil(5_000) { !host.hasWindowFocus() }
+        rule.onNodeWithTag("agent.side.new").performClick()
+        rule.waitUntil(5_000) { host.hasWindowFocus() }
+        commit("新侧边")
+        input.assertTextEquals("新侧边")
+        rule.onNodeWithTag("agent.side.back").performClick()
+        input.assertTextEquals("主会话")
+
+        rule.runOnIdle { state.value = side }
+        commit("已有侧边")
+        input.assertTextEquals("已有侧边")
+        rule.runOnIdle { state.value = other }
+        commit("其他会话")
+        input.assertTextEquals("其他会话")
+        rule.runOnIdle { state.value = main }
+        input.assertTextEquals("主会话")
+        rule.runOnIdle { state.value = sideDraft }
+        input.assertTextEquals("新侧边")
     }
 
     @Test fun attachmentsAreDirectActionsAndPlanKeepsDraft() {

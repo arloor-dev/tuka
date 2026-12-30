@@ -1312,7 +1312,7 @@ internal fun AgentChatContent(
     val draftStates = composer.drafts
     val inputState = draftStates.getOrPut(conversationKey) { androidx.compose.foundation.text.input.TextFieldState() }
     val input = inputState.text
-    val composerFocus = remember { FocusRequester() }
+    val composerFocus = remember(inputState) { FocusRequester() }
     val chatScope = rememberCoroutineScope()
     val planModes = composer.plan
     var planMode by planModes.getOrPut(conversationKey) { mutableStateOf(false) }
@@ -1348,7 +1348,7 @@ internal fun AgentChatContent(
         )
     }
 
-    var composerFocused by remember { mutableStateOf(false) }
+    var composerFocused by remember(inputState) { mutableStateOf(false) }
     var followOutput by remember { mutableStateOf(true) }
     var userHasDraggedList by remember { mutableStateOf(false) }
     var restoredConversationKey by remember { mutableStateOf<String?>(null) }
@@ -1402,7 +1402,7 @@ internal fun AgentChatContent(
     val documents = remember(cards) { cards.associateBy { it.location } }
     val latestPlan = remember(cards) { cards.firstOrNull { it.kind == "implementation_plan" } }
     var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
-    var focusComposer by remember(conversationKey) { mutableStateOf(false) }
+    var focusComposer by remember(inputState) { mutableStateOf(false) }
     val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
     val reviewEnabled = !uiState.running && !uiState.compacting && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
         !uiState.conversationLoading && !uiState.targetOfflineOrAuthError
@@ -1450,7 +1450,7 @@ internal fun AgentChatContent(
         readerKey = null
         focusComposer = true
     }
-    LaunchedEffect(readerKey, focusComposer) {
+    LaunchedEffect(inputState, readerKey, focusComposer) {
         if (readerKey == null && focusComposer) {
             withFrameNanos { }
             composerFocus.requestFocus()
@@ -2311,57 +2311,61 @@ internal fun AgentChatContent(
                 }
             },
             input = {
-                BasicTextField(
-                    state = inputState,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 32.dp, max = 160.dp)
-                        .padding(vertical = 2.dp)
-                        .focusRequester(composerFocus)
-                        .onFocusChanged { composerFocused = it.isFocused }
-                        .contentReceiver { content ->
-                            receivePastedImages(
-                                content = content,
-                                context = context,
-                                supportsImages = supportsImages,
-                                remainingSlots = MAX_AGENT_ATTACHMENTS - usedAttachmentSlots,
-                                onImages = onPasteImages,
-                            )
-                        }
-                        .testTag("agent.input"),
-                    lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                    enabled = !uiState.conversationLoading,
-                    textStyle = ChatBodyTextStyle.copy(
-                        color = TextPrimary,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                    ),
-                    cursorBrush = SolidColor(Primary),
-                    decorator = { innerTextField ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (input.isEmpty()) {
-                                Text(
-                                    text = when {
-                                        uiState.runSnapshot?.active?.phase == "stopping" -> "正在停止…"
-                                        uiState.isSubmitting -> "正在提交…"
-                                        planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
-                                        uiState.sideParent != null && uiState.activeSessionId != null -> "继续在侧边会话提问…"
-                                        uiState.sideParent != null -> "基于当前主会话上下文提问…"
-                                        supportsFiles -> "输入消息，或添加附件"
-                                        supportsImages -> "输入消息，或添加图片"
-                                        else -> "输入消息"
-                                    },
-                                    style = ChatBodyTextStyle.copy(fontSize = 14.sp, lineHeight = 20.sp),
-                                    color = TextSubtle,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                // A sheet can own window focus during navigation. Reusing the editor then
+                // leaves the IME connected to the previous draft even after the sheet closes.
+                key(inputState) {
+                    BasicTextField(
+                        state = inputState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 32.dp, max = 160.dp)
+                            .padding(vertical = 2.dp)
+                            .focusRequester(composerFocus)
+                            .onFocusChanged { composerFocused = it.isFocused }
+                            .contentReceiver { content ->
+                                receivePastedImages(
+                                    content = content,
+                                    context = context,
+                                    supportsImages = supportsImages,
+                                    remainingSlots = MAX_AGENT_ATTACHMENTS - usedAttachmentSlots,
+                                    onImages = onPasteImages,
                                 )
                             }
-                            innerTextField()
-                        }
-                    },
-                )
+                            .testTag("agent.input"),
+                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                        enabled = !uiState.conversationLoading,
+                        textStyle = ChatBodyTextStyle.copy(
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                        ),
+                        cursorBrush = SolidColor(Primary),
+                        decorator = { innerTextField ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (input.isEmpty()) {
+                                    Text(
+                                        text = when {
+                                            uiState.runSnapshot?.active?.phase == "stopping" -> "正在停止…"
+                                            uiState.isSubmitting -> "正在提交…"
+                                            planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
+                                            uiState.sideParent != null && uiState.activeSessionId != null -> "继续在侧边会话提问…"
+                                            uiState.sideParent != null -> "基于当前主会话上下文提问…"
+                                            supportsFiles -> "输入消息，或添加附件"
+                                            supportsImages -> "输入消息，或添加图片"
+                                            else -> "输入消息"
+                                        },
+                                        style = ChatBodyTextStyle.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                                        color = TextSubtle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                    )
+                }
             },
             model = {
                 AgentModelSelector(
