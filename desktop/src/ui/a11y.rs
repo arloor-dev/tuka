@@ -1,7 +1,8 @@
 use gpui::{
     Div, ElementId, InteractiveElement as _, KeyDownEvent, ParentElement as _, Role, SharedString,
-    Stateful, StatefulInteractiveElement as _, div,
+    Stateful, StatefulInteractiveElement as _, Styled, div,
 };
+use gpui_base::{ElementExt as _, SelectableText};
 
 /// Returns a `Stateful<Div>` exposed as a static text node (`Role::Label`) with
 /// a stable element ID so GPUI emits it into the AccessKit accessibility tree.
@@ -76,12 +77,28 @@ pub fn a11y_status(
 
 /// Returns a `Stateful<Div>` exposed as an alert (`Role::Alert`).
 pub fn a11y_alert(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    selectable_value(id, Role::Alert, text)
+}
+
+/// Use the same selection primitive as Label::selectable without adding a
+/// second AX node or overriding the parent alert/status color and line height.
+pub fn selectable_value(
+    id: impl Into<ElementId>,
+    role: Role,
+    text: impl Into<SharedString>,
+) -> Stateful<Div> {
     let text = text.into();
     div()
         .id(id)
-        .role(Role::Alert)
+        .role(role)
         .aria_label(text.clone())
-        .child(text)
+        .cursor_text()
+        .child(
+            div()
+                .min_w_0()
+                .child(SelectableText::new("value", text).in_paint_order())
+                .contain_text_selection("value-selection"),
+        )
 }
 
 /// Returns `true` when a key-down event is an unmodified Enter or Space press,

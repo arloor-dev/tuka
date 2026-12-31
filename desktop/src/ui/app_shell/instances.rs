@@ -485,13 +485,12 @@ fn render_notice_bar(tone: NoticeTone, text: &str, cx: &App) -> impl IntoElement
                 .child(Icon::new(icon).xsmall().text_color(accent)),
         )
         .child(
-            div()
+            selectable_value("instance-notice", Role::Label, text.to_owned())
                 .flex_1()
                 .min_w_0()
                 .text_xs()
                 .line_height(gpui::relative(1.45))
-                .text_color(theme.foreground)
-                .child(text.to_owned()),
+                .text_color(theme.foreground),
         )
 }
 
@@ -2699,12 +2698,10 @@ impl TukaApp {
                             ),
                     )
                     .child(
-                        div()
+                        selectable_value("instance-meta", Role::Label, meta_parts.join(" · "))
                             .text_xs()
                             .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(meta_parts.join(" · ")),
+                            .text_color(theme.muted_foreground),
                     );
 
                 if let Some(err) = current_health
@@ -2718,11 +2715,9 @@ impl TukaApp {
                     .filter(|s| !s.is_empty())
                 {
                     summary_card = summary_card.child(
-                        div()
+                        a11y_alert("instance-health-error", err.to_owned())
                             .text_xs()
-                            .text_color(theme.danger)
-                            .truncate()
-                            .child(err.to_owned()),
+                            .text_color(theme.danger),
                     );
                 }
 

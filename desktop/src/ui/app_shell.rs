@@ -15,7 +15,7 @@ use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, Work
 use crate::tray::TrayHandle;
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_heading_with, a11y_label, a11y_label_with, a11y_status,
-    is_activation_key, named_id,
+    is_activation_key, named_id, selectable_value,
 };
 use crate::ui::chat_view::{
     ActivityOverrides, ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView,
@@ -21478,7 +21478,7 @@ impl Render for TukaApp {
                     .border_b_1()
                     .border_color(cx.theme().danger)
                     .child(
-                        a11y_label("app-banner-message", msg.clone())
+                        selectable_value("app-banner-message", Role::Label, msg.clone())
                             .accessibility_id("tuka.banner.message")
                             .flex_1()
                             .min_w_0()

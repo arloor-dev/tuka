@@ -2016,6 +2016,43 @@ impl TukaApp {
         });
         w.refresh();
         w.draw(cx).clear(cx);
+        // Exercise real hit testing on the strip, then restore the original
+        // order for the keyboard, focus and terminal lifecycle checks below.
+        let strip = app.read(cx).right_wb.tab_bar_scroll.clone();
+        for (from, target, after) in [(1, 2, true), (2, 1, false)] {
+            use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+            let start = strip.bounds_for_item(from).unwrap().center() + strip.offset();
+            let bounds = strip.bounds_for_item(target).unwrap();
+            let end = bounds.center() + strip.offset()
+                + gpui::point(if after { px(6.) } else { px(-6.) }, px(0.));
+            w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                position: start,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }), cx);
+            for position in [start + gpui::point(px(6.), px(0.)), end] {
+                w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }), cx);
+                w.draw(cx).clear(cx);
+            }
+            assert!(cx.has_active_drag(), "workbench tab drag did not start");
+            w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                position: end,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }), cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+            let wb = &app.read(cx).right_wb;
+            assert_eq!(wb.tabs[target].kind, Context);
+            assert_eq!(wb.active_tab().unwrap().kind, NewTab);
+            assert_eq!(wb.tabs[0].kind, Terminal { session_id });
+        }
         let mut press = |key, expected| {
             w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
             w.refresh();

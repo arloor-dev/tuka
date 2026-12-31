@@ -7,7 +7,7 @@ use crate::api::client::OpenCodeUsageSnapshot;
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::ui::a11y::{
-    a11y_alert, a11y_heading, a11y_label, a11y_status, is_activation_key, named_id,
+    a11y_alert, a11y_heading, a11y_label, a11y_status, is_activation_key, named_id, selectable_value,
 };
 use crate::ui::app_shell::copy_button;
 use crate::ui::model_icons::{model_logo_badge, model_logo_icon};
@@ -23,9 +23,10 @@ use gpui::{
     ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
     Window, div, px,
 };
-use gpui_base::{A11yDisabledExt as _, Selectable as _};
+use gpui_base::{A11yDisabledExt as _, ElementExt as _, Selectable as _};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
+use gpui_component::label::Label;
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
@@ -1280,12 +1281,11 @@ fn render_copyable_path_box(
         .border_1()
         .border_color(crate::ui::theme::subtle_card_border(is_dark))
         .child(
-            a11y_label(id, path)
+            selectable_value(id, Role::Label, path)
                 .accessibility_id(a11y_id)
                 .tooltip(move |window, cx| Tooltip::new(path_tooltip.clone()).build(window, cx))
                 .flex_1()
                 .min_w_0()
-                .truncate()
                 .font_family(theme.mono_font_family.clone())
                 .text_xs()
                 .text_color(theme.foreground.opacity(0.88)),
@@ -2438,10 +2438,9 @@ pub fn render_models_panel<T: 'static>(
                                                 )
                                                 .when(!acct_err.is_empty(), |col| {
                                                     col.child(
-                                                        div()
+                                                        a11y_alert("account-error", acct_err)
                                                             .text_xs()
-                                                            .text_color(theme.danger)
-                                                            .child(acct_err),
+                                                            .text_color(theme.danger),
                                                     )
                                                 }),
                                         )
@@ -4460,8 +4459,9 @@ pub fn render_schedules_panel<T: 'static>(
                                 .font_semibold(),
                             )
                             .child(
-                                a11y_label(
+                                selectable_value(
                                     named_id(format!("sched-item:{tid}:status")),
+                                    Role::Label,
                                     status_text,
                                 )
                                 .text_xs()
@@ -5968,7 +5968,6 @@ fn render_remote_pairing_section<T: 'static>(
 
             let uri_copy = connect_url.clone();
             let uri_display = format_wrapped_mono_display(&connect_url, 64);
-            let base_display = format_wrapped_mono_display(&base_url, 64);
             let on_copy_uri = on_copy_text;
 
             let mut row = h_flex()
@@ -6003,9 +6002,10 @@ fn render_remote_pairing_section<T: 'static>(
                     .overflow_hidden()
                     .gap_2()
                     .child(
-                        a11y_label(
+                        selectable_value(
                             named_id(format!("remote-{key}-base-url")),
-                            base_display,
+                            Role::Label,
+                            base_url,
                         )
                         .w_full()
                         .min_w_0()
@@ -6230,7 +6230,7 @@ pub fn render_remote_panel<T: 'static>(
 
     if let Some((detail, dot_color, is_err)) = tunnel_detail_banner {
         let mut status_content = v_flex().flex_1().min_w_0().gap_2().child(
-            a11y_status("remote-tunnel-status", detail.clone(), detail)
+            selectable_value("remote-tunnel-status", Role::Status, detail)
                 .w_full()
                 .min_w_0()
                 .text_xs()
@@ -6748,7 +6748,7 @@ pub fn render_remote_panel<T: 'static>(
                 })
                 .child(div().size(px(8.)).mt(px(4.)).flex_shrink_0().rounded_full().bg(dot_color))
                 .child(
-                    a11y_status("remote-runtime-status", detail.clone(), detail)
+                    selectable_value("remote-runtime-status", Role::Status, detail)
                         .flex_1()
                         .min_w_0()
                         .text_xs()

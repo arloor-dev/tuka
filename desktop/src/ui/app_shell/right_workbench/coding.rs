@@ -498,11 +498,10 @@ impl TukaApp {
         let mut body = v_flex().w_full().min_w_0().pb_4();
         if let Some(err) = &st.error {
             body = body.child(
-                div()
+                a11y_alert("coding-tab-error", err.clone())
                     .p_3()
                     .text_xs()
-                    .text_color(theme.danger)
-                    .child(err.clone()),
+                    .text_color(theme.danger),
             );
         }
         if !st.vm.turns.is_empty() {

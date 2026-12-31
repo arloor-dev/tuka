@@ -654,10 +654,9 @@ pub(super) fn render_picker<T: 'static>(
     }
     if let Some(err) = &picker.error {
         panel = panel.child(
-            div()
+            a11y_alert(named_id(format!("provider-error:{provider}")), err.clone())
                 .text_xs()
-                .text_color(cx.theme().danger)
-                .child(err.clone()),
+                .text_color(cx.theme().danger),
         );
     }
     panel.into_any_element()

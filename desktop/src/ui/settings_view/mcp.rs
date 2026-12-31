@@ -540,7 +540,18 @@ pub(crate) fn server_details(s: &McpServer, cx: &App) -> impl IntoElement {
                     .border_color(theme.danger.opacity(0.32))
                     .text_color(theme.danger)
                     .child(Icon::new(IconName::CircleAlert).xsmall().mt(px(2.)))
-                    .child(div().flex_1().min_w_0().child(s.last_error.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Label::new(s.last_error.clone())
+                                    .selectable(true)
+                                    .cursor_text()
+                                    .text_color(theme.danger),
+                            )
+                            .contain_text_selection("server-error"),
+                    ),
             )
         })
         .when(!s.enabled, |v| {

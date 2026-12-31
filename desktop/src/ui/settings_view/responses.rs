@@ -1198,10 +1198,9 @@ pub(super) fn connections_panel<T: 'static>(
             let mut picker_col = v_flex().w_full().gap_1p5().child(controls);
             if let Some(error) = picker.and_then(|p| p.error.as_ref()) {
                 picker_col = picker_col.child(
-                    div()
+                    a11y_alert("connection-error", error.clone())
                         .text_xs()
-                        .text_color(theme.danger)
-                        .child(error.clone()),
+                        .text_color(theme.danger),
                 );
             }
             if let Some(m) = option {

@@ -466,15 +466,18 @@ impl TukaApp {
                             .text_xs()
                             .text_color(theme.danger)
                             .child(Icon::new(IconName::CircleAlert).xsmall().mt(px(2.)))
-                            .child(div().flex_1().min_w_0().child(p.error.clone())),
+                            .child(
+                                selectable_value("mcp-error", Role::Label, p.error.clone())
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
                     )
                     .when_some(file_hint, |el, hint| {
                         el.child(
-                            div()
+                            selectable_value("mcp-file-hint", Role::Label, hint)
                                 .text_xs()
                                 .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(hint),
+                                .text_color(theme.muted_foreground),
                         )
                     }),
             );

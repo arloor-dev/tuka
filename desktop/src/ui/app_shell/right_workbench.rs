@@ -126,6 +126,93 @@ impl WorkbenchTab {
     }
 }
 
+struct TabDrag {
+    owner: gpui::EntityId,
+    id: String,
+}
+
+struct TabDragPreview {
+    title: SharedString,
+    strip: ScrollHandle,
+}
+
+// ScrollHandle stores unscrolled child bounds. Use the same midpoint rule for
+// the insertion marker and the actual drop, including gaps and trailing space.
+fn tab_drop_slot(strip: &ScrollHandle, x: Pixels) -> Option<(usize, Pixels)> {
+    let offset = strip.offset().x;
+    let count = strip.children_count();
+    for i in 0..count {
+        let bounds = strip.bounds_for_item(i)?;
+        if x < bounds.center().x + offset {
+            return Some((i, bounds.left() + offset));
+        }
+        if i + 1 == count {
+            return Some((count, bounds.right() + offset));
+        }
+    }
+    None
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let strip = self.strip.clone();
+        div()
+            .relative()
+            .child(
+                div()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .rounded(px(8.))
+                    .shadow_sm()
+                    .opacity(0.8)
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .max_w(px(164.))
+                    .truncate()
+                    .child(self.title.clone()),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        let pos = window.mouse_position();
+                        let area = strip.bounds();
+                        if area.contains(&pos)
+                            && let Some((_, x)) = tab_drop_slot(&strip, pos.x)
+                        {
+                            let x = x.max(area.left()).min(area.right() - px(2.));
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(gpui::point(x, area.top()), gpui::size(px(2.), area.size.height)),
+                                cx.theme().primary,
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+}
+
+fn reorder_tab(tabs: &mut [WorkbenchTab], id: &str, slot: usize) -> bool {
+    // A tab can disappear or change index while a background task finishes.
+    let Some(from) = tabs.iter().position(|tab| tab.id == id) else {
+        return false;
+    };
+    if slot > tabs.len() || slot == from || slot == from + 1 {
+        return false;
+    }
+    if slot > from {
+        tabs[from..slot].rotate_left(1);
+    } else {
+        tabs[slot..=from].rotate_right(1);
+    }
+    true
+}
+
 fn format_async_task_tab_title(tool: Option<&str>, task_id: &str) -> String {
     let short_id = task_id.get(..6).unwrap_or(task_id);
     let prefix = match tool {
@@ -5832,6 +5919,8 @@ impl TukaApp {
             ("关闭标签页 (Ctrl+W)", "关闭此标签页\nCtrl+W 关闭当前标签页")
         };
         let tabs_snapshot = self.right_wb.tabs.clone();
+        let owner = cx.entity_id();
+        let strip = self.right_wb.tab_bar_scroll.clone();
         let mut tab_strip = h_flex()
             .id("wb-tab-strip")
             .flex_1()
@@ -5839,7 +5928,37 @@ impl TukaApp {
             .items_center()
             .gap_1()
             .overflow_x_scroll()
-            .track_scroll(&self.right_wb.tab_bar_scroll);
+            .track_scroll(&self.right_wb.tab_bar_scroll)
+            .on_drag_move::<TabDrag>(move |event, window, cx| {
+                let pos = event.event.position;
+                if event.drag(cx).owner != owner || !event.bounds.contains(&pos) {
+                    return;
+                }
+                let dx = if pos.x < event.bounds.left() + px(18.) {
+                    px(12.)
+                } else if pos.x > event.bounds.right() - px(18.) {
+                    px(-12.)
+                } else {
+                    return;
+                };
+                let mut offset = strip.offset();
+                let next = (offset.x + dx).clamp(-strip.max_offset().x, px(0.));
+                if next != offset.x {
+                    offset.x = next;
+                    strip.set_offset(offset);
+                    window.refresh();
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
+                let wb = &mut this.right_wb;
+                if drag.owner == owner
+                    && let Some((slot, _)) = tab_drop_slot(&wb.tab_bar_scroll, window.mouse_position().x)
+                    && reorder_tab(&mut wb.tabs, &drag.id, slot)
+                {
+                    this.scroll_active_workbench_tab_into_view();
+                    cx.notify();
+                }
+            }));
 
         for tab in &tabs_snapshot {
             let is_active = active_id.as_deref() == Some(tab.id.as_str());
@@ -6037,6 +6156,8 @@ impl TukaApp {
             }
 
             // Keep the tab details and the close shortcut on separate hover targets.
+            let display_title = SharedString::from(display_title);
+            let strip = self.right_wb.tab_bar_scroll.clone();
             let label = h_flex()
                 .id("wb-tab-label")
                 .items_center()
@@ -6064,7 +6185,7 @@ impl TukaApp {
                         })
                         .when(is_preview, |d| d.italic())
                         .text_color(if is_active { fg } else { muted_fg })
-                        .child(display_title),
+                        .child(display_title.clone()),
                 );
 
             let mut pill = h_flex()
@@ -6087,6 +6208,17 @@ impl TukaApp {
                     }
                 })
                 .cursor_pointer()
+                .when(tabs_snapshot.len() > 1, |pill| {
+                    pill.on_drag(
+                        TabDrag { owner, id: tab.id.clone() },
+                        move |_, _, _, cx| {
+                            cx.new(|_| TabDragPreview {
+                                title: display_title.clone(),
+                                strip: strip.clone(),
+                            })
+                        },
+                    )
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_workbench_tab(&tab_id_click, window, cx);
                 }))
@@ -6691,14 +6823,13 @@ impl TukaApp {
             .border_b_1()
             .border_color(theme.border.opacity(0.75))
             .child(
-                div()
+                selectable_value("wb-md-path", Role::Label, display_path)
                     .flex_1()
                     .min_w_0()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(display_path),
+                    .truncate(),
             )
             .child(
                 h_flex()
@@ -6770,11 +6901,10 @@ impl TukaApp {
                 .child("正在加载 Markdown 文件…")
                 .into_any_element()
         } else if let Some(err) = &entry.error {
-            div()
+            a11y_alert("wb-md-error", format!("无法读取文件：{err}"))
                 .p_6()
                 .text_xs()
                 .text_color(theme.danger)
-                .child(format!("无法读取文件：{err}"))
                 .into_any_element()
         } else if source_mode {
             with_surface_selection(&self.right_wb.selection, || {
@@ -7684,14 +7814,13 @@ impl TukaApp {
         if let Some(err) = &st.error {
             body = body.child(
                 div().px_4().pt_2().child(
-                    div()
+                    a11y_alert("side-chat-error", err.clone())
                         .px_3()
                         .py_2()
                         .rounded(px(8.))
                         .bg(theme.danger.opacity(0.10))
                         .text_xs()
-                        .text_color(theme.danger)
-                        .child(err.clone()),
+                        .text_color(theme.danger),
                 ),
             );
         }
@@ -9080,11 +9209,10 @@ impl TukaApp {
                 .child("正在加载 Diff…")
                 .into_any_element()
         } else if let Some(err) = cache.and_then(|c| c.error.as_ref()) {
-            div()
+            a11y_alert("wb-diff-error", err.clone())
                 .p_6()
                 .text_xs()
                 .text_color(theme.danger)
-                .child(err.clone())
                 .into_any_element()
         } else if let Some(diff) = cache.and_then(|c| c.diff.as_ref()) {
             if diff.diff.trim().is_empty() {
@@ -9380,6 +9508,37 @@ mod tests {
     };
     use crate::terminal::{Group, Manager};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn reorder_uses_live_tab_ids_and_preserves_preview_and_terminal() {
+        let mut tabs = vec![
+            WorkbenchTab::terminal(9, "shell".into()),
+            WorkbenchTab {
+                id: "preview".into(),
+                title: "diff".into(),
+                kind: WorkbenchTabKind::GitDiff {
+                    repo_root: "/project".into(),
+                    path: "lib.rs".into(),
+                    preview: true,
+                },
+            },
+            WorkbenchTab::terminal(7, "other".into()),
+        ];
+        let preview = tabs[1].kind.clone();
+        assert!(super::reorder_tab(&mut tabs, "wb-term-9", 3));
+        assert_eq!(tabs[0].kind, preview);
+        assert_eq!(tabs[2].id, "wb-term-9");
+        assert!(super::reorder_tab(&mut tabs, "preview", 2));
+        assert_eq!(tabs[1].kind, preview);
+        assert!(super::reorder_tab(&mut tabs, "wb-term-9", 0));
+        assert_eq!(tabs[0].title, "shell");
+        assert_eq!(active_terminal_in(&tabs, Some("wb-term-9")), Some(9));
+        for slot in [2, 3, 4] {
+            assert!(!super::reorder_tab(&mut tabs, "preview", slot));
+        }
+        assert!(!super::reorder_tab(&mut tabs, "closed", 0));
+        assert_eq!(tabs[2].kind, preview);
+    }
 
     #[test]
     fn delivery_distinguishes_rejection_from_an_interrupted_reply() {

@@ -329,9 +329,23 @@ impl Render for Replay {
                     v_flex()
                         .w(px(240.))
                         .h_full()
+                        .relative()
                         .pt(px(30.))
                         .child(selectable_text("step", "STEP"))
                         .child(selectable_text("reply", "REPLY"))
+                        .child(
+                            v_flex()
+                                .absolute()
+                                .top(px(130.))
+                                .left_0()
+                                .w_full()
+                                .child(ui::a11y::a11y_alert("test-error", "失败 /tmp/测试.rs"))
+                                .child(ui::a11y::selectable_value(
+                                    "test-path",
+                                    gpui::Role::Label,
+                                    "/tmp/项目 A/main.rs",
+                                )),
+                        )
                         .contain_text_selection("side-pane"),
                 )
                 .into_any_element()
@@ -1822,19 +1836,33 @@ async fn drive(
             }
             cx.update(|window, cx| {
                 let side = window.viewport_size().width - px(230.);
-                // Start on the other panel with Shift, in the main paragraph gap,
-                // and finally outside either containment boundary.
-                for (start, end, shift) in [
-                    (point(side, px(119.)), point(side + px(85.), px(154.)), true),
+                // Shift and blank drags must not cross panes. Drag across the
+                // two selectable values in both directions to check isolation.
+                for (start, end, shift, expected) in [
+                    (point(side, px(119.)), point(side + px(85.), px(154.)), true, None),
                     (
                         point(px(12.), px(150.)),
                         point(side + px(85.), px(154.)),
                         false,
+                        None,
                     ),
                     (
                         point(px(12.), px(12.)),
                         point(side + px(85.), px(154.)),
                         false,
+                        None,
+                    ),
+                    (
+                        point(side - px(9.), px(223.)),
+                        point(side + px(210.), px(265.)),
+                        false,
+                        Some("失败 /tmp/测试.rs"),
+                    ),
+                    (
+                        point(side + px(170.), px(246.)),
+                        point(side - px(9.), px(223.)),
+                        false,
+                        Some("/tmp/项目 A/main.rs"),
                     ),
                 ] {
                     let modifiers = gpui::Modifiers {
@@ -1872,7 +1900,9 @@ async fn drive(
                     );
                     window.draw(cx).clear(cx);
                     let text = gpui_base::TextSelection::selected_text(window, cx);
-                    if shift {
+                    if let Some(expected) = expected {
+                        assert_eq!(text, expected, "selection crossed adjacent values");
+                    } else if shift {
                         assert!(
                             !text.contains("FIRST") && !text.contains("LAST"),
                             "shift crossed panes: {text}"
@@ -1886,7 +1916,7 @@ async fn drive(
                 }
             })
             .unwrap();
-            println!("PASS: isolated timeline and subagent selections, Shift and blank drags");
+            println!("PASS: isolated timeline and subagent selections, Shift, blank drags, error and path");
             cx.update(|_, cx| cx.quit()).unwrap();
             return;
         }

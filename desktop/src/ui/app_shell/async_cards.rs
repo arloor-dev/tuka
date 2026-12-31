@@ -1736,7 +1736,7 @@ impl TukaApp {
                 .text_xs()
                 .text_color(theme.danger)
                 .child(Icon::new(IconName::CircleAlert).xsmall())
-                .child(err);
+                .child(a11y_alert("task-output-error", err).flex_1().min_w_0());
             content = content.child(if is_shell {
                 banner
                     .h_auto()
