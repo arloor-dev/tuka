@@ -9,6 +9,7 @@ pub use journal::{Evidence, step_action};
 mod native;
 mod overlay;
 mod screen;
+pub(crate) use screen::BROWSER_IMAGES;
 pub use screen::Selected;
 mod command;
 use crate::declaration;
@@ -238,7 +239,11 @@ impl Controller {
         Ok(Arc::new(Self {
             device,
             scope: scope.clone(),
-            screen: screen::Screen::new(images, driver.managed.as_ref().map(|m| m.shots.clone()))?,
+            screen: screen::Screen::new(
+                device,
+                images,
+                driver.managed.as_ref().map(|m| m.shots.clone()),
+            )?,
             driver,
         }))
     }
@@ -292,9 +297,16 @@ impl Tool for Controller {
 }
 impl Hook for Controller {
     fn observe(&self, ctx: &RunContext<'_>, signal: &tuka_runtime::Signal<'_>) {
-        if ctx.scope == &self.scope
-            && let Some(m) = &self.driver.managed
+        if ctx.scope != &self.scope {
+            return;
+        }
+        if self.browser_memory()
+            && let tuka_runtime::Signal::Committed(entry) = signal
+            && matches!(entry.change, tuka_runtime::Change::Model { .. })
         {
+            self.screen.advance();
+        }
+        if let Some(m) = &self.driver.managed {
             m.journal.observe(signal);
         }
     }
@@ -307,7 +319,6 @@ impl Hook for Controller {
         if ctx.scope != &self.scope {
             return Err(Error::Conflict);
         }
-        self.screen
-            .inject(tail, 2usize.saturating_sub(request.temporary_images()))
+        self.screen.inject(tail, request.temporary_images())
     }
 }

@@ -12,11 +12,53 @@ pub struct Selected {
     pub media: Media,
 }
 
+pub(crate) const BROWSER_IMAGES: usize = 3;
+const BROWSER_ROUNDS: usize = 3;
+
+#[derive(Default)]
+struct Library {
+    shots: BTreeMap<PathBuf, Shot>,
+    // Clocked by committed model responses, not retries, tool calls or summaries.
+    round: usize,
+    recent: Vec<Frame>, // oldest active use first
+}
+
+struct Frame {
+    path: PathBuf,
+    media: Media,
+    touched: usize,
+    explicit: bool,
+}
+
+impl Library {
+    fn remember(&mut self, path: PathBuf, media: Media, explicit: bool) {
+        self.recent.retain(|f| f.path != path);
+        if self.recent.len() == BROWSER_IMAGES {
+            self.recent.remove(0);
+        }
+        self.recent.push(Frame {
+            path,
+            media,
+            touched: self.round,
+            explicit,
+        });
+    }
+    fn advance(&mut self) {
+        self.round += 1;
+        self.recent
+            .retain(|f| self.round - f.touched < BROWSER_ROUNDS);
+    }
+}
+
 struct Shot {
     anchor: MessageId,
     call: CallId,
     committed: bool,
     delivered: bool,
+    captured_at: usize,
+    // Move the already encoded pixels into the bounded window on commit.
+    pending: Option<Media>,
+    kind: &'static str,
     digest: [u8; 32],
     header: String,
     viewport: Option<Value>,
@@ -39,7 +81,8 @@ pub(super) struct Screen {
     pub directory: PathBuf,
     _temporary: Option<TempDir>,
     pub enabled: bool,
-    shots: Mutex<BTreeMap<PathBuf, Shot>>,
+    browser: bool,
+    library: Mutex<Library>,
 }
 fn read(path: &Path) -> Result<(DynamicImage, [u8; 32])> {
     let mut bytes = vec![];
@@ -68,6 +111,14 @@ impl Shot {
         }
         Ok(image)
     }
+    fn browser_header(&self, round: usize) -> String {
+        let when = match round - self.captured_at {
+            0 => "just captured".to_owned(),
+            1 => "historical, 1 turn ago".to_owned(),
+            age => format!("historical, {age} turns ago"),
+        };
+        format!("[{} — {when}]{}", self.kind, self.header)
+    }
     fn prepare(&self, path: &Path) -> Result<Selected> {
         let mut media = crate::vision::encoded(&self.image(path)?, 1600)
             .map_err(|_| Error::Storage)?
@@ -79,18 +130,23 @@ impl Shot {
             .into_owned();
         Ok(Selected {
             media,
-            header: self.header.clone(),
+            header: format!(
+                "[Ephemeral {} — visible only on this turn]{}Note: This image is attached only for this turn to preserve prompt cache. Record key visual findings/coordinates in your response or tool arguments; call crop_screenshot to zoom into small icons/handles with a coordinate grid.",
+                self.kind, self.header
+            ),
         })
     }
 }
 impl Screen {
-    pub fn new(enabled: bool, managed: Option<PathBuf>) -> Result<Self> {
+    pub fn new(device: Device, enabled: bool, managed: Option<PathBuf>) -> Result<Self> {
+        let browser = device == Device::Browser && enabled;
         if let Some(directory) = managed {
             return Ok(Self {
                 directory,
                 _temporary: None,
                 enabled,
-                shots: Mutex::default(),
+                browser,
+                library: Mutex::default(),
             });
         }
         let directory = tempfile::Builder::new()
@@ -107,11 +163,12 @@ impl Screen {
             directory: directory.path().to_path_buf(),
             _temporary: Some(directory),
             enabled,
-            shots: Mutex::default(),
+            browser,
+            library: Mutex::default(),
         })
     }
     pub fn path(&self, kind: &str) -> Result<PathBuf> {
-        let i = self.shots.lock().map_err(|_| Error::Storage)?.len();
+        let i = self.library.lock().map_err(|_| Error::Storage)?.shots.len();
         if i >= 64 && self._temporary.is_some() {
             return Err(Error::Denied);
         }
@@ -138,9 +195,14 @@ impl Screen {
     ) -> Result<(u32, u32)> {
         let (image, digest) = read(path)?;
         let (w, h) = image.dimensions();
-        let (_, sw, sh) = crate::vision::encoded(&image, 1600).map_err(|_| Error::Storage)?;
-        // Verbatim formatImageHeader from the host's subagentvision module.
-        let mut header = if let Some(c) = crop {
+        let (mut media, sw, sh) =
+            crate::vision::encoded(&image, 1600).map_err(|_| Error::Storage)?;
+        media.name = path
+            .file_name()
+            .ok_or(Error::Input)?
+            .to_string_lossy()
+            .into_owned();
+        let header = if let Some(c) = crop {
             let (x, y, w, h) = (c.x, c.y, c.width, c.height);
             let unit = if c.unit.is_empty() {
                 "source image px"
@@ -148,7 +210,7 @@ impl Screen {
                 &c.unit
             };
             let mut text = format!(
-                "[Ephemeral Zoomed Screenshot — visible only on this turn] (zoomed crop)\npath: {}\ncrop ({unit}): x={x}, y={y}, width={w}, height={h} (range x:[{x}..{}], y:[{y}..{}])\n",
+                " (zoomed crop)\npath: {}\ncrop ({unit}): x={x}, y={y}, width={w}, height={h} (range x:[{x}..{}], y:[{y}..{}])\n",
                 path.display(),
                 x + w,
                 y + h
@@ -158,7 +220,7 @@ impl Screen {
             }
             text
         } else {
-            let mut text = "[Ephemeral Screenshot — visible only on this turn]".to_string();
+            let mut text = String::new();
             if !label.is_empty() {
                 text.push_str(&format!(" ({label})"));
             }
@@ -177,36 +239,81 @@ impl Screen {
             }
             text
         };
-        header.push_str("Note: This image is attached only for this turn to preserve prompt cache. Record key visual findings/coordinates in your response or tool arguments; call crop_screenshot to zoom into small icons/handles with a coordinate grid.");
+        let mut library = self.library.lock().map_err(|_| Error::Storage)?;
+        // A fresh crop of an old page is still an observation of the old page.
+        let captured_at = crop
+            .and_then(|c| library.shots.get(&c.path))
+            .map_or(library.round, |source| source.captured_at);
         let shot = Shot {
             anchor: ctx.anchor.clone(),
             call: ctx.call.id.clone(),
             committed: false,
             delivered: false,
+            captured_at,
+            pending: self.browser.then_some(media),
+            kind: if crop.is_some() {
+                "Zoomed Screenshot"
+            } else {
+                "Screenshot"
+            },
             digest,
             viewport,
             header,
         };
-        self.shots
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .insert(path.into(), shot);
+        library.shots.insert(path.into(), shot);
         Ok(if crop.is_some() { (sw, sh) } else { (w, h) })
     }
     pub fn confirm(&self, anchor: &MessageId, output: &Output) {
-        if let Ok(mut shots) = self.shots.lock() {
-            for shot in shots.values_mut() {
-                if &shot.anchor == anchor && shot.call == output.id && !output.aborted {
-                    shot.committed = true
-                }
+        if let Ok(mut library) = self.library.lock()
+            && let Some((path, shot)) = library
+                .shots
+                .iter_mut()
+                .find(|(_, s)| &s.anchor == anchor && s.call == output.id)
+        {
+            let pending = shot.pending.take();
+            if output.aborted {
+                return;
+            }
+            shot.committed = true;
+            if let Some(media) = pending {
+                let path = path.clone();
+                library.remember(path, media, false);
             }
         }
     }
-    pub fn inject(&self, tail: &mut Tail, limit: usize) -> Result<()> {
+    pub fn advance(&self) {
+        if let Ok(mut library) = self.library.lock() {
+            library.advance();
+        }
+    }
+    pub fn inject(&self, tail: &mut Tail, used: usize) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let mut shots = self.shots.lock().map_err(|_| Error::Storage)?;
+        let mut library = self.library.lock().map_err(|_| Error::Storage)?;
+        if self.browser {
+            let mut blocks = vec![];
+            // Vision has already supplied explicitly requested images, in user order.
+            let available = BROWSER_IMAGES.saturating_sub(used);
+            let auto = library
+                .recent
+                .iter()
+                .filter(|f| !(f.explicit && f.touched == library.round));
+            for frame in auto.rev().take(available) {
+                let shot = &library.shots[&frame.path];
+                blocks.push(Content::Text(shot.browser_header(library.round)).into());
+                blocks.push(Content::Media(frame.media.clone()).into());
+            }
+            if !blocks.is_empty() {
+                tail.push(Message {
+                    role: Role::User,
+                    blocks,
+                })?;
+            }
+            return Ok(());
+        }
+        let limit = 2usize.saturating_sub(used);
+        let shots = &mut library.shots;
         let mut fresh = vec![];
         for (path, shot) in shots.iter_mut() {
             if shot.committed && !shot.delivered {
@@ -236,7 +343,8 @@ impl Screen {
         Ok(())
     }
     pub fn select(&self, names: &[String]) -> Result<Vec<Selected>> {
-        let shots = self.shots.lock().map_err(|_| Error::Storage)?;
+        let library = self.library.lock().map_err(|_| Error::Storage)?;
+        let shots = &library.shots;
         let mut out = Vec::<Selected>::new();
         for name in names.iter().take(2) {
             if out.iter().any(|s| s.media.name == *name) {
@@ -254,7 +362,8 @@ impl Screen {
     pub fn crop(&self, ctx: &ToolContext<'_>) -> Result<Value> {
         let mut c: Crop = serde_json::from_str(&ctx.call.arguments).map_err(|_| Error::Input)?;
         let (source, viewport) = {
-            let shots = self.shots.lock().map_err(|_| Error::Storage)?;
+            let library = self.library.lock().map_err(|_| Error::Storage)?;
+            let shots = &library.shots;
             let shot = shots
                 .get(&c.path)
                 .filter(|s| s.committed)
@@ -367,11 +476,26 @@ fn overlay(img: &mut DynamicImage, left: u32, top: u32, logical_w: u32, logical_
     }
 }
 impl Controller {
+    pub(crate) fn browser_memory(&self) -> bool {
+        self.screen.browser
+    }
+    // An explicit read refreshes retention, but never the original capture date.
+    pub(crate) fn recall(&self, path: &Path, media: &Media) -> Result<String> {
+        let mut library = self.screen.library.lock().map_err(|_| Error::Storage)?;
+        let shot = library
+            .shots
+            .get(path)
+            .filter(|s| s.committed)
+            .ok_or(Error::Denied)?;
+        let header = shot.browser_header(library.round);
+        library.remember(path.to_owned(), media.clone(), true);
+        Ok(header)
+    }
     pub(crate) fn captured(&self, raw: &str) -> Option<Vec<u8>> {
         let path = Path::new(raw);
         let digest = {
-            let s = self.screen.shots.lock().ok()?;
-            s.get(path).filter(|s| s.committed)?.digest
+            let s = self.screen.library.lock().ok()?;
+            s.shots.get(path).filter(|s| s.committed)?.digest
         };
         let mut data = vec![];
         regular(path, 16 << 20)
@@ -380,5 +504,125 @@ impl Controller {
             .read_to_end(&mut data)
             .ok()?;
         (<[u8; 32]>::from(Sha256::digest(&data)) == digest).then_some(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuka_runtime::{Change, Entry, Purpose, Route, Signal, message::Call, user_message};
+
+    #[test]
+    fn browser_evicts_least_recent_capture_or_recall() {
+        let mut library = Library::default();
+        let pixel = crate::vision::encoded(&DynamicImage::new_rgb8(1, 1), 1600)
+            .unwrap()
+            .0;
+        for name in ["a", "b", "c"] {
+            library.remember(name.into(), pixel.clone(), false);
+        }
+        library.advance();
+        library.remember("a".into(), pixel.clone(), true);
+        library.remember("d".into(), pixel, false);
+        let names = |l: &Library| l.recent.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&library), ["c", "a", "d"].map(PathBuf::from));
+        library.advance();
+        library.advance();
+        assert_eq!(names(&library), ["a", "d"].map(PathBuf::from));
+        library.advance();
+        assert!(library.recent.is_empty());
+    }
+
+    #[test]
+    fn only_browser_reuses_committed_pixels_across_projections_and_summary() {
+        for device in [Device::Browser, Device::Computer] {
+            let scope = Scope {
+                app: device.agent().into(),
+                agent: device.agent().into(),
+                user: "user".into(),
+                session: "session".into(),
+            };
+            let controller = Controller::open(&scope, device, Arc::default(), true).unwrap();
+            let run = RunContext {
+                scope: &scope,
+                run: &"run".into(),
+                origin: Default::default(),
+                cancel: &Default::default(),
+                turn_cancel: None,
+            };
+            let ctx = ToolContext {
+                run: &run,
+                anchor: &"model".into(),
+                input: &"user".into(),
+                call: &Call {
+                    id: "shot".into(),
+                    name: device.cli().into(),
+                    arguments: "{}".into(),
+                },
+            };
+            let path = controller.screen.path("shot").unwrap();
+            DynamicImage::new_rgb8(1, 1).save(&path).unwrap();
+            controller.screen.record(&ctx, &path).unwrap();
+            let count = || {
+                let mut tail = Tail::default();
+                controller.screen.inject(&mut tail, 0).unwrap();
+                Request {
+                    route: &Route {
+                        provider: "fixture".into(),
+                        model: "test".into(),
+                        signed_parts: false,
+                    },
+                    prefix: &Default::default(),
+                    cache_key: "test",
+                    history: vec![],
+                    tail,
+                    purpose: Purpose::Generate,
+                    max_output_tokens: None,
+                }
+                .temporary_images()
+            };
+            assert_eq!(count(), 0);
+            let raw = path.to_str().unwrap();
+            assert!(controller.captured(raw).is_none());
+            controller.committed(
+                &run,
+                ctx.anchor,
+                &Output {
+                    id: ctx.call.id.clone(),
+                    name: device.cli().into(),
+                    body: "{}".into(),
+                    media: vec![],
+                    aborted: false,
+                },
+            );
+            assert!(controller.captured(raw).is_some());
+            assert_eq!(count(), 1);
+            // The cached observation survives a modified file; an explicit re-read must not.
+            std::fs::write(&path, b"changed").unwrap();
+            assert!(controller.captured(raw).is_none());
+            let summary = Entry {
+                scope: scope.clone(),
+                run: run.run.clone(),
+                id: "summary".into(),
+                revision: 1,
+                time_ms: 0,
+                inherited_from: None,
+                change: Change::Summary {
+                    through: 1,
+                    idle: None,
+                    event_count: 1,
+                    budget_before: None,
+                    budget_after: None,
+                    live_head: None,
+                    message: user_message("summary"),
+                    usage: Default::default(),
+                },
+            };
+            controller.observe(&run, &Signal::Committed(&summary));
+            for _ in 0..3 {
+                assert_eq!(count(), usize::from(device == Device::Browser));
+            }
+            assert_eq!(controller.screen.library.lock().unwrap().round, 0);
+        }
     }
 }

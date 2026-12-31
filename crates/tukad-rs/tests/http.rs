@@ -2273,12 +2273,13 @@ cp "$HOME/pixel.png" "$7"
     fs::write(&binary, script).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(root.join("pixel.png"),STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()).unwrap();
+    fs::copy(root.join("pixel.png"), root.join("project/shot-1.png")).unwrap();
     let manifest=json!({"browser":{"binary":binary,"sha256":format!("{:x}",Sha256::digest(script)),"browser":"edge","profile":"Default","session":"fixture","cdpPort":4567,"calls":[["screenshot"]]}}).to_string();
     let path = root.join("controllers.json");
     fs::write(&path, &manifest).unwrap();
     let digest = format!("{:x}", Sha256::digest(&manifest));
     let log = Requests::default();
-    // Hold the child's final answer until the live client can actually read both files.
+    // Pause the child until the live client can actually read both files.
     let seen = Arc::new(tokio::sync::Notify::new());
     let app=Router::new().route("/v1/responses",post(|State((log,seen)):State<(Requests, Arc<tokio::sync::Notify>)>,Json(v):Json<Value>|async move{
         if log.lock().unwrap().len() == 4 {
@@ -2288,16 +2289,27 @@ cp "$HOME/pixel.png" "$7"
         let n=list.len();
         let call=|name:&str,a:Value|json!({"type":"function_call","call_id":format!("step{n}"),"name":name,"arguments":a.to_string()});
         let answer=|text:&str|json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+        let path = |key: &str| {
+            v["input"].as_array().unwrap().iter().find_map(|p| {
+                let result: Value = serde_json::from_str(p["output"].as_str()?).ok()?;
+                result.get(key).cloned()
+            }).unwrap_or_default()
+        };
         let item=match n {
             0=>call("browser_agent",json!({"task":"read private fixture","require_live":true})),
-            1=>call("agent_browser",json!({"args":["snapshot","--cdp","3333"]})),
-            2=>call("agent_browser",json!({"args":["agent-browser","screenshot"]})),
-            3=>{
-                let previous=v["input"].as_array().unwrap().iter().rev().find_map(|p|p["output"].as_str()).unwrap_or("{}");
-                let result:Value=serde_json::from_str(previous).unwrap_or_default();
-                call("crop_screenshot",json!({"path":result["screenshot_path"],"x":0,"y":0,"width":1,"height":1}))
-            },
-            4=>answer("read complete\n<selected_screenshots>[\"crop-2.png\"]</selected_screenshots>"),
+            1|7|8=>call("agent_browser",json!({"args":["snapshot","--cdp","3333"]})),
+            2|4=>call("agent_browser",json!({"args":["agent-browser","screenshot"]})),
+            3=>call("crop_screenshot",json!({"path":path("screenshot_path"),"x":0,"y":0,"width":1,"height":1})),
+            // Refresh the oldest image on its third visible turn, preserving comparison order.
+            5=>call("inspect_image",json!({"images":[
+                {"source":path("screenshot_path"),"label":"full"},
+                {"source":path("crop_path"),"label":"detail"}],"question":"compare"})),
+            // A workspace file with the same name and pixels is still a one-shot image.
+            6=>call("inspect_image",json!({"source":"shot-1.png"})),
+            9=>call("inspect_image",json!({"images":[
+                {"source":path("crop_path"),"label":"first"},
+                {"source":path("crop_path"),"label":"again"}]})),
+            10=>answer("read complete\n<selected_screenshots>[\"crop-2.png\"]</selected_screenshots>"),
             _=>answer("parent complete")
         };
         list.push(v);
@@ -2369,10 +2381,10 @@ cp "$HOME/pixel.png" "$7"
     let job = &detail["events"][2]["parts"][0]["result"];
     assert_eq!(job["subagent_app_name"], "tuka_browser_subagent");
     assert_eq!(job["summary"], "read complete");
-    assert_eq!(job["step_records"].as_array().unwrap().len(), 3);
+    assert_eq!(job["step_records"].as_array().unwrap().len(), 9);
     assert_eq!(
         fs::read_to_string(root.join("driver-log")).unwrap(),
-        "approved"
+        "approvedapproved"
     );
     let id = job["subagent_session_id"].as_str().unwrap();
     let notices = watching.await.unwrap();
@@ -2389,6 +2401,13 @@ cp "$HOME/pixel.png" "$7"
         (2, "screenshot", Some("shot-1.png")),
         (3, "crop_screenshot", None),
         (3, "crop_screenshot", Some("crop-2.png")),
+        (4, "screenshot", None),
+        (4, "screenshot", Some("shot-3.png")),
+        (5, "inspect_image", None),
+        (6, "inspect_image", None),
+        (7, "snapshot", None),
+        (8, "snapshot", None),
+        (9, "inspect_image", None),
     ];
     assert_eq!(progress.len(), expected.len());
     for (event, (step, action, shot)) in progress.iter().zip(expected) {
@@ -2422,19 +2441,34 @@ cp "$HOME/pixel.png" "$7"
     stop(child).await;
     server.abort();
     let list = log.lock().unwrap();
-    assert_eq!(list.len(), 6);
+    assert_eq!(list.len(), 12);
     assert_ne!(list[0]["prompt_cache_key"], list[1]["prompt_cache_key"]);
-    assert_eq!(list[0]["tools"], list[5]["tools"]);
+    assert_eq!(list[0]["tools"], list[11]["tools"]);
     assert!(!list[1].to_string().contains("parent-only input"));
     assert!(list[2]["input"].to_string().contains("permission denied"));
-    for i in [3, 4, 5] {
+    for (i, count) in [0, 0, 0, 1, 2, 3, 3, 3, 2, 0, 1, 1].into_iter().enumerate() {
         assert_eq!(
             list[i]["input"].to_string().matches("base64,").count(),
-            1,
+            count,
             "request {i}"
-        )
+        );
     }
-    assert!(!list[5]["input"].to_string().contains("driver-log"));
+    let input = |i: usize| list[i]["input"].to_string();
+    assert!(input(4).contains("Zoomed Screenshot — historical, 1 turn ago"));
+    let pair = input(6);
+    let full = pair.find("Screenshot — historical, 3 turns ago").unwrap();
+    let crop = pair
+        .find("Zoomed Screenshot — historical, 3 turns ago")
+        .unwrap();
+    assert!(full < crop && crop < pair.find("Screenshot — historical, 1 turn ago").unwrap());
+    assert!(pair.contains(r#"label=\"full\""#) && pair.contains(r#"label=\"detail\""#));
+    assert!(pair.contains(r#"focus=\"compare\""#));
+    assert!(input(7).contains("Temporary image 1, this request only"));
+    assert_eq!(input(8).matches("historical, 5 turns ago").count(), 2);
+    assert!(input(10).contains("Zoomed Screenshot — historical, 7 turns ago"));
+    assert!(input(10).contains(r#"label=\"first\""#) && input(10).contains(r#"label=\"again\""#));
+    assert!(!input(11).contains("driver-log"));
+    assert!(input(11).contains("visible only on this turn"));
 }
 #[tokio::test]
 async fn side_chat_keeps_its_frozen_workspace_across_a_live_parent_checkpoint() {
