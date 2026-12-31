@@ -322,3 +322,4 @@ impl Sources {
     }
 }
 mod desktop;
+pub use desktop::ReferenceKind;

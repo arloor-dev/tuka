@@ -37,6 +37,7 @@ async-stream = "0.3"
 anstream = "1"
 base64 = "0.22"
 percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 chrono = "0.4"
 chrono-tz = "0.10"
 iana-time-zone = "0.1"

@@ -172,7 +172,109 @@ impl Sources {
         )
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceKind {
+    Image,
+    Pdf,
+    Markdown,
+    Text,
+}
+
+impl ReferenceKind {
+    pub fn for_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" => Some(Self::Image),
+            "pdf" => Some(Self::Pdf),
+            "md" | "markdown" | "mdx" => Some(Self::Markdown),
+            "txt" | "csv" | "tsv" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
+
 impl Sources {
+    /// Only for an exact destination already authorized by the session. Do not
+    /// turn the destination's parent into a new project or a tool grant.
+    pub fn referenced_file(&self, raw: &str) -> Result<(PathBuf, Vec<u8>)> {
+        use std::path::Component;
+        let path = if let Some(rest) = raw.strip_prefix("~/") {
+            let rest = Path::new(rest);
+            if rest.has_root() || !matches!(rest.components().next(), Some(Component::Normal(_))) {
+                return Err(Error::Denied);
+            }
+            self.home.as_ref().ok_or(Error::Denied)?.join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        if !self.desktop
+            || !path.is_absolute()
+            || raw.starts_with("//")
+            || raw.starts_with(r"\\")
+            || raw.chars().any(char::is_control)
+            || sensitive(&path)
+            || path.components().any(|part| match part {
+                Component::Normal(name) => {
+                    fs::protected(name) || name.to_string_lossy().ends_with([' ', '.'])
+                }
+                Component::ParentDir => true,
+                #[cfg(windows)]
+                Component::Prefix(p) => !matches!(
+                    p.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                ),
+                _ => false,
+            })
+        {
+            return Err(Error::Denied);
+        }
+        let kind = ReferenceKind::for_path(&path).ok_or(Error::Denied)?;
+        // Walk every component without following links. Only the system-owned
+        // macOS /tmp and /var aliases may be resolved before the walk.
+        let anchor = path.ancestors().last().ok_or(Error::Denied)?;
+        #[cfg(target_os = "macos")]
+        let anchor = [Path::new("/tmp"), Path::new("/var")]
+            .into_iter()
+            .find(|p| path.starts_with(p))
+            .unwrap_or(anchor);
+        let ws = Workspace::bound(&[anchor.to_owned()], &self.denied, true)
+            .map_err(|_| Error::Denied)?;
+        let relative = path
+            .strip_prefix(anchor)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or(Error::Denied)?;
+        let key = ws.key(relative).map_err(|_| Error::Denied)?;
+        // Denied locations are canonical. Recheck filesystem aliases (notably
+        // case-insensitive volumes), but still open the original path no-follow.
+        if !ws.exists(&key).map_err(|_| Error::Denied)? {
+            return Err(Error::Denied);
+        }
+        let canonical = path.canonicalize().map_err(|_| Error::Denied)?;
+        if sensitive(&canonical) || self.denied.iter().any(|dir| canonical.starts_with(dir)) {
+            return Err(Error::Denied);
+        }
+        let bytes = ws.read(&key, 50 << 20).map_err(|_| Error::Denied)?;
+        let valid = match kind {
+            ReferenceKind::Image => {
+                crate::attachments::image_header(&bytes).is_some_and(|(mime, _, _)| {
+                    matches!(
+                        mime,
+                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                    )
+                })
+            }
+            ReferenceKind::Pdf => bytes.starts_with(b"%PDF-"),
+            ReferenceKind::Text | ReferenceKind::Markdown => {
+                !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok()
+            }
+        };
+        if !valid {
+            return Err(Error::Denied);
+        }
+        Ok((path, bytes))
+    }
+
     pub fn preview_file(&self, raw: &str, external_markdown: bool) -> Result<(PathBuf, Vec<u8>)> {
         let file = if raw
             .get(..7)
@@ -207,9 +309,7 @@ impl Sources {
                 && !raw.starts_with("//")
                 && !raw.starts_with(r"\\")
                 && !sensitive(p)
-                && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-                    matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx")
-                })
+                && ReferenceKind::for_path(p) == Some(ReferenceKind::Markdown)
                 && !self.denied.iter().any(|dir| p.starts_with(dir))
         };
         if !self.desktop || !external_markdown || !permitted(&file) {

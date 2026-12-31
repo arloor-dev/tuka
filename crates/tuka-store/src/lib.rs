@@ -153,9 +153,17 @@ impl Store {
     /// both the owner and the indexed event identity.
     pub fn after(&self, scope: &Scope, after: u64) -> Result<Vec<Entry>> {
         let conn = self.reader()?;
+        if self.needs_writer(&conn, scope)? {
+            drop(conn);
+            let writer = self.conn.lock().map_err(|_| Error::Storage)?;
+            return Self::read_entries(&writer, scope, after);
+        }
+        Self::read_entries(&conn, scope, after)
+    }
+    fn needs_writer(&self, conn: &Connection, scope: &Scope) -> Result<bool> {
         // Only an imported pending question needs the writer's connection-local
         // active_route (MCP authorization). Never replicate it to reader handles.
-        if self.files.is_some()
+        Ok(self.files.is_some()
             && conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM tuka_prior_wait w JOIN scopes s ON s.id=w.scope
@@ -163,18 +171,43 @@ impl Store {
                     params![scope.app, scope.user, scope.session, scope.agent],
                     |r| r.get::<_, bool>(0),
                 )
-                .map_err(database)?
-        {
+                .map_err(database)?)
+    }
+
+    /// Visit newest first without retaining the entire transcript. The predicate
+    /// runs on a read snapshot and must not call back into the store.
+    pub fn any_after(
+        &self,
+        scope: &Scope,
+        after: u64,
+        mut matches: impl FnMut(&Entry) -> bool,
+    ) -> Result<bool> {
+        let conn = self.reader()?;
+        if self.needs_writer(&conn, scope)? {
+            // Do not hold the writer while testing imported message content.
             drop(conn);
-            let writer = self.conn.lock().map_err(|_| Error::Storage)?;
-            return Self::read_entries(&writer, scope, after);
+            return Ok(self.after(scope, after)?.iter().rev().any(matches));
         }
-        Self::read_entries(&conn, scope, after)
+        Self::scan_entries(&conn, scope, after, |entry| matches(&entry))
     }
     fn read_entries(conn: &Connection, scope: &Scope, after: u64) -> Result<Vec<Entry>> {
+        let mut entries = vec![];
+        Self::scan_entries(conn, scope, after, |entry| {
+            entries.push(entry);
+            false
+        })?;
+        entries.reverse();
+        Ok(entries)
+    }
+    fn scan_entries(
+        conn: &Connection,
+        scope: &Scope,
+        after: u64,
+        mut matches: impl FnMut(Entry) -> bool,
+    ) -> Result<bool> {
         let Some(id) = scope_id(conn, scope)? else {
             return if after == 0 {
-                Ok(vec![])
+                Ok(false)
             } else {
                 Err(Error::Conflict)
             };
@@ -190,7 +223,7 @@ impl Store {
             )
             .map_err(database)?;
         let mut rows = stmt.query(params![id, after]).map_err(database)?;
-        let mut entries = vec![];
+        let mut count = 0;
         let mut imported = None;
         let mut covered = 0;
         while let Some(row) = rows.next().map_err(database)? {
@@ -218,19 +251,21 @@ impl Store {
                 covered = covered.max(*through);
             }
             if &entry.scope != scope
-                || Some(entry.revision) != tip.checked_sub(entries.len() as u64)
+                || Some(entry.revision) != tip.checked_sub(count)
                 || entry.id.0 != row.get::<_, String>(0).map_err(database)?
                 || entry.run.0 != row.get::<_, String>(1).map_err(database)?
             {
                 return Err(Error::Conflict);
             }
-            entries.push(entry);
+            count += 1;
+            if matches(entry) {
+                return Ok(true);
+            }
         }
-        if after + entries.len() as u64 != tip {
+        if tip.checked_sub(count) != Some(after) {
             return Err(Error::Conflict);
         }
-        entries.reverse();
-        Ok(entries)
+        Ok(false)
     }
     pub fn checkpoint(&self) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| Error::Storage)?;

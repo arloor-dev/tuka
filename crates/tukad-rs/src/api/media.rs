@@ -373,24 +373,15 @@ pub(super) fn response(
 }
 
 pub(super) async fn workspace_file(
-    sources: tuka_tools::skills::Sources,
-    path: String,
-    external_markdown: bool,
+    read: impl FnOnce() -> Result<(std::path::PathBuf, Vec<u8>)> + Send + 'static,
     w: u32,
     download: bool,
     headers: HeaderMap,
-    evidence: Option<tuka_tools::control::Evidence>,
 ) -> Reply<Response> {
-    if path.is_empty() {
-        return Err(Error::Input.into());
-    }
     let permit = PREVIEW.acquire().await.map_err(|_| Error::Storage)?;
     let res = tokio::task::spawn_blocking(move || -> Result<_> {
         let _permit = permit;
-        let (path, bytes) = match evidence {
-            Some(shot) => shot.read()?,
-            None => sources.preview_file(&path, external_markdown)?,
-        };
+        let (path, bytes) = read()?;
         let name = path
             .file_name()
             .and_then(|v| v.to_str())
