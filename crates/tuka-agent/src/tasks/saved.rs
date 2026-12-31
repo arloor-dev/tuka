@@ -50,6 +50,7 @@ impl State {
                 client_report: None,
                 live_usage: Usage::default(),
                 child_revision: 0,
+                pending_shots: HashMap::new(),
                 binary: Default::default(),
             };
             if !job.view.output_expired {

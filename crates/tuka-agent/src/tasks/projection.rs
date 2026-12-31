@@ -15,7 +15,19 @@ impl Job {
                 let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
                 self.view.action = step_action(&call.name, &args).to_owned();
                 if let Some(records) = client["step_records"].as_array_mut() {
-                    // Only coding reports include paths or command previews.
+                    // Only controller output can supply a screenshot path, never the command arguments.
+                    if matches!(self.view.tool.as_str(), "browser_agent" | "computer_agent")
+                        && matches!(
+                            call.name.as_str(),
+                            "agent_browser" | "computer_ctl" | "crop_screenshot"
+                        )
+                        && matches!(
+                            self.view.action.as_str(),
+                            "screenshot" | "capture" | "crop_screenshot"
+                        )
+                    {
+                        self.pending_shots.insert(call.id.clone(), self.view.step);
+                    }
                     let record = if self.view.tool == "coding_agent" {
                         crate::Step::from_call(self.view.step, call, &args)
                     } else {
@@ -60,6 +72,32 @@ impl Job {
             _ => return None,
         }
         Some(changed)
+    }
+    /// Patch the original step without moving the running task's latest action backwards.
+    pub(super) fn finish_screenshot(&mut self, output: &Output) -> Option<Value> {
+        let step = self.pending_shots.remove(&output.id)?;
+        if output.aborted {
+            return None;
+        }
+        let result: Value = serde_json::from_str(&output.body).ok()?;
+        if result.get("error").is_some() || result["exit_code"].as_i64().is_some_and(|v| v != 0) {
+            return None;
+        }
+        let key = match output.name.as_str() {
+            "crop_screenshot" => "crop_path",
+            "agent_browser" | "computer_ctl" => "screenshot_path",
+            _ => return None,
+        };
+        let path = result[key].as_str().filter(|p| !p.trim().is_empty())?;
+        let client = self.client_report.as_mut()?;
+        let record = client["step_records"].get_mut(step - 1)?;
+        record["screenshot_path"] = json!(path);
+        let progress = json!({"step":step,"action":record["action"],"screenshotPath":path});
+        if client["screenshots"].is_null() {
+            client["screenshots"] = json!([]);
+        }
+        client["screenshots"].as_array_mut()?.push(json!(path));
+        Some(progress)
     }
     pub fn receipt(&self) -> Value {
         let mut value = json!({
@@ -124,7 +162,7 @@ impl Job {
                 self.view.usage = crate::report::usage(usage);
                 let mut detail = r.body.clone();
                 if let Some(progress) = self.client_report.take() {
-                    for key in ["step_records", "compaction"] {
+                    for key in ["step_records", "screenshots", "compaction"] {
                         if let Some(v) = progress.get(key)
                             && detail.get(key).is_none()
                         {

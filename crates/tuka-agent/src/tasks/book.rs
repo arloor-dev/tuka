@@ -19,6 +19,7 @@ pub struct ChildActivity<'a> {
     pub signal: &'a Signal<'a>,
     pub child_revision: u64,
     pub compaction: Option<Value>,
+    pub screenshot: Option<Value>,
 }
 type ActivityHandler = dyn Fn(ChildActivity<'_>) + Send + Sync;
 
@@ -95,8 +96,19 @@ impl Hook for TaskBook {
         if child_name(&job.view.tool) != Some(ctx.scope.agent.as_str()) {
             return;
         }
-        let Some(changed) = job.progress(ctx, signal) else {
-            return;
+        let (changed, screenshot) = match signal {
+            Signal::ToolFinished(output, _) => {
+                let Some(progress) = job.finish_screenshot(output) else {
+                    return;
+                };
+                (true, Some(progress))
+            }
+            _ => {
+                let Some(changed) = job.progress(ctx, signal) else {
+                    return;
+                };
+                (changed, None)
+            }
         };
         if changed {
             job.view.revision += 1;
@@ -106,6 +118,7 @@ impl Hook for TaskBook {
             let activity = ChildActivity {
                 task: job.view.clone(),
                 child_revision: job.child_revision,
+                screenshot,
                 signal,
                 compaction: job
                     .client_report

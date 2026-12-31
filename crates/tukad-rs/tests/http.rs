@@ -2278,7 +2278,12 @@ cp "$HOME/pixel.png" "$7"
     fs::write(&path, &manifest).unwrap();
     let digest = format!("{:x}", Sha256::digest(&manifest));
     let log = Requests::default();
-    let app=Router::new().route("/v1/responses",post(|State(log):State<Requests>,Json(v):Json<Value>|async move{
+    // Hold the child's final answer until the live client can actually read both files.
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let app=Router::new().route("/v1/responses",post(|State((log,seen)):State<(Requests, Arc<tokio::sync::Notify>)>,Json(v):Json<Value>|async move{
+        if log.lock().unwrap().len() == 4 {
+            seen.notified().await;
+        }
         let mut list=log.lock().unwrap();
         let n=list.len();
         let call=|name:&str,a:Value|json!({"type":"function_call","call_id":format!("step{n}"),"name":name,"arguments":a.to_string()});
@@ -2298,7 +2303,7 @@ cp "$HOME/pixel.png" "$7"
         list.push(v);
         let frame=json!({"type":"response.completed","response":{"status":"completed","output":[item]}});
         format!("data: {frame}\n\n")
-    })).with_state(log.clone());
+    })).with_state((log.clone(), seen.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2325,6 +2330,20 @@ cp "$HOME/pixel.png" "$7"
         .send()
         .await
         .unwrap();
+    let watching = tokio::spawn(async move {
+        notices_until(events, |event| {
+            if event["type"] == "browser_agent_progress"
+                && let Some(path) = event["payload"]["screenshotPath"].as_str()
+            {
+                assert!(fs::metadata(path).unwrap().len() > 0);
+                if event["payload"]["step"] == 3 {
+                    seen.notify_one();
+                }
+            }
+            event["type"] == "run_finished"
+        })
+        .await
+    });
     let stream = client
         .post(format!("{url}/run_sse"))
         .bearer_auth(TOKEN)
@@ -2356,20 +2375,37 @@ cp "$HOME/pixel.png" "$7"
         "approved"
     );
     let id = job["subagent_session_id"].as_str().unwrap();
-    let notices = notices_until(events, |e| e["type"] == "run_finished").await;
+    let notices = watching.await.unwrap();
     let progress: Vec<_> = notices
         .iter()
         .filter(|n| n["type"] == "browser_agent_progress")
         .map(|n| &n["payload"])
         .collect();
-    let actions = ["snapshot", "screenshot", "crop_screenshot"];
-    assert_eq!(progress.len(), actions.len());
-    for (i, action) in actions.into_iter().enumerate() {
-        assert_eq!(progress[i]["sessionId"], sid);
-        assert_eq!(progress[i]["subagentSessionId"], id);
-        assert_eq!(progress[i]["step"], i + 1);
-        assert_eq!(progress[i]["action"], action);
-        assert_eq!(job["step_records"][i]["action"], action);
+    // Completion patches the same step before the next command starts. The failed
+    // snapshot has no image, and no command output or pixels belong in progress.
+    let expected = [
+        (1usize, "snapshot", None),
+        (2, "screenshot", None),
+        (2, "screenshot", Some("shot-1.png")),
+        (3, "crop_screenshot", None),
+        (3, "crop_screenshot", Some("crop-2.png")),
+    ];
+    assert_eq!(progress.len(), expected.len());
+    for (event, (step, action, shot)) in progress.iter().zip(expected) {
+        assert_eq!(event["sessionId"], sid);
+        assert_eq!(event["subagentSessionId"], id);
+        assert_eq!(event["step"], step);
+        assert_eq!(event["action"], action);
+        let record = &job["step_records"][step - 1];
+        assert_eq!(record["action"], action);
+        assert!(event.get("result").is_none() && event.get("stdout").is_none());
+        if let Some(name) = shot {
+            assert!(event["screenshotPath"].as_str().unwrap().ends_with(name));
+            assert_eq!(event["screenshotPath"], record["screenshot_path"]);
+            assert_eq!(event["screenshotPath"], job["screenshots"][step - 2]);
+        } else {
+            assert!(event.get("screenshotPath").is_none());
+        }
     }
     let history = client
         .get(format!("{url}/sessions/{sid}/subagent-sessions/{id}"))

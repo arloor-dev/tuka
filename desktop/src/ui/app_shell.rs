@@ -20,7 +20,7 @@ use crate::ui::a11y::{
 use crate::ui::chat_view::{
     ActivityOverrides, ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView,
     RECENT_ACTIVITY_LIMIT, ReplyUsage, SubagentCompactionStatus, SubagentLiveStats,
-    TimelinePlanCache, abbreviate_home, chat_content_column, format_short_url,
+    TimelinePlanCache, abbreviate_home, chat_content_column, format_short_url, is_screenshot_step,
     normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
     render_side_chat_timeline, render_usage_compact_pill, split_filename_dir,
     toggle_activity_override, virtual_enabled,
@@ -17171,35 +17171,6 @@ impl TukaApp {
                     .child(format!("{count} 步")),
             );
         }
-        if total_screenshot_count > 0 {
-            header_left = header_left.child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py_px()
-                    .rounded_sm()
-                    .bg(theme
-                        .primary
-                        .opacity(if self.is_dark { 0.16 } else { 0.10 }))
-                    .border_1()
-                    .border_color(
-                        theme
-                            .primary
-                            .opacity(if self.is_dark { 0.30 } else { 0.22 }),
-                    )
-                    .text_xs()
-                    .text_color(theme.primary)
-                    .child(
-                        Icon::new(IconName::Image)
-                            .xsmall()
-                            .text_color(theme.primary),
-                    )
-                    .child(format!("{total_screenshot_count} 张截图")),
-            );
-        }
-
         let mut body = v_flex().w_full().min_w_0().gap_3().p_3();
 
         // 1. Task Goal section
@@ -17571,10 +17542,18 @@ impl TukaApp {
         );
         let subagent_preview_entity = cx.entity().clone();
         let subagent_prewarm_entity = cx.entity().clone();
-        let subagent_gallery_for_cb = subagent_gallery.clone();
+        let first_shot = if !step_screenshots.is_empty() {
+            subagent_gallery.first().cloned()
+        } else if !remaining_screenshot_paths.is_empty() {
+            // Skip any Markdown illustrations in the summary when opening legacy runs.
+            let key = format!("{agent_prefix}:shot:0");
+            subagent_gallery.iter().find(|item| item.key == key).cloned()
+        } else {
+            None
+        };
         let on_preview_subagent_image = OnPreviewImage::new(
             move |key, fallback, cx| {
-                let gallery = subagent_gallery_for_cb.clone();
+                let gallery = subagent_gallery.clone();
                 subagent_preview_entity.update(cx, |this, cx| {
                     this.open_gallery_image(
                         gallery,
@@ -17591,6 +17570,64 @@ impl TukaApp {
                 });
             },
         );
+
+        // Screenshots live in the step timeline, not in a second strip below the summary.
+        // Older runs may only have a flat list; keep those accessible through the count.
+        if let Some(first) = first_shot {
+            let down = on_preview_subagent_image.clone();
+            let source = first.source.clone();
+            let preview = on_preview_subagent_image.clone();
+            let open = move |cx: &mut App| preview.open(first.key.clone(), first.clone(), cx);
+            let ring = theme.ring;
+            let hover = theme.primary.opacity(0.18);
+            header_left = header_left.child(
+                h_flex()
+                    .id(named_id(format!("{agent_prefix}:screenshots")))
+                    .role(Role::Button)
+                    .aria_label(format!("查看 {total_screenshot_count} 张截图"))
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                        down.prewarm(source.clone(), cx);
+                    })
+                    .on_click({
+                        let open = open.clone();
+                        move |_, _, cx| open(cx)
+                    })
+                    .on_key_down(move |event, _, cx| {
+                        if is_activation_key(event) {
+                            open(cx);
+                        }
+                    })
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme
+                        .primary
+                        .opacity(if self.is_dark { 0.16 } else { 0.10 }))
+                    .border_1()
+                    .border_color(
+                        theme
+                            .primary
+                            .opacity(if self.is_dark { 0.30 } else { 0.22 }),
+                    )
+                    .text_xs()
+                    .text_color(theme.primary)
+                    .child(
+                        Icon::new(IconName::Image)
+                            .xsmall()
+                            .text_color(theme.primary),
+                    )
+                    .child(format!("{total_screenshot_count} 张截图")),
+            );
+        }
 
         // 3. Live / Recorded Step Timeline
         if !resolved_steps.is_empty() {
@@ -17884,104 +17921,6 @@ impl TukaApp {
                                 )),
                         ),
                 );
-            }
-
-            // 5. Remaining screenshots gallery if any (e.g. zoomed crops or legacy runs without step metadata)
-            if !remaining_screenshot_paths.is_empty() {
-                let ring = theme.ring;
-                let hover_border = theme.primary.opacity(0.65);
-                let mut gallery = v_flex()
-                    .w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .p_2p5()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("页面截图（{}）", remaining_screenshot_paths.len())),
-                    );
-                for (idx, path) in remaining_screenshot_paths.into_iter().enumerate() {
-                    let shot_key = format!("{agent_prefix}:shot:{idx}");
-                    let shot_title = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("页面截图 {}", idx + 1));
-                    let open_target = self
-                        .api
-                        .remote
-                        .is_none()
-                        .then(|| path.to_string_lossy().into_owned());
-                    let fallback_item = ImagePreviewItem {
-                        key: shot_key.clone(),
-                        source: self.api.screenshot(&path),
-                        title: shot_title.clone(),
-                        open_target,
-                    };
-                    let cb_down = on_preview_subagent_image.clone();
-                    let source_down = fallback_item.source.clone();
-                    let cb_click = on_preview_subagent_image.clone();
-                    let key_click = shot_key.clone();
-                    let item_click = fallback_item.clone();
-                    let cb_key = on_preview_subagent_image.clone();
-                    let key_key = shot_key.clone();
-                    let item_key = fallback_item;
-
-                    let known_dims = lookup_image_dimensions(&source_down);
-                    let mut gallery_card = div()
-                        .id(named_id(shot_key))
-                        .role(Role::Image)
-                        .aria_label(format!("{shot_title}，点击查看大图"))
-                        .focusable()
-                        .tab_stop(true)
-                        .w_full()
-                        .rounded_md()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.muted.opacity(0.35))
-                        .cursor_pointer()
-                        .focus_visible(move |s| s.border_color(ring))
-                        .hover(move |s| s.border_color(hover_border))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            GlobalState::suppress_text_selection(cx);
-                            cb_down.prewarm(source_down.clone(), cx);
-                        })
-                        .on_click(move |_, _, cx| {
-                            cb_click.open(key_click.clone(), item_click.clone(), cx);
-                        })
-                        .on_key_down(move |event, _, cx| {
-                            if is_activation_key(event) {
-                                cx.stop_propagation();
-                                cb_key.open(key_key.clone(), item_key.clone(), cx);
-                            }
-                        });
-                    if let Some((w, h)) = known_dims {
-                        gallery_card = gallery_card.max_h(px(220.));
-                        gallery_card.style().aspect_ratio = Some((w as f32) / (h as f32).max(1.0));
-                        gallery_card = gallery_card.child(
-                            img(self.api.screenshot(&path))
-                                .image_cache(&self.subagent_image_cache)
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Contain),
-                        );
-                    } else {
-                        gallery_card = gallery_card.child(
-                            img(self.api.screenshot(&path))
-                                .image_cache(&self.subagent_image_cache)
-                                .w_full()
-                                .max_h(px(220.)),
-                        );
-                    }
-                    gallery = gallery.child(gallery_card);
-                }
-                body = body.child(gallery);
             }
         } else if done {
             body = body.child(
@@ -22760,10 +22699,11 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_step_detection_matches_screenshot_and_capture() {
+    fn screenshot_step_detection_includes_crops() {
         assert!(is_screenshot_step("screenshot"));
         assert!(is_screenshot_step(" Screenshot "));
         assert!(is_screenshot_step("capture"));
+        assert!(is_screenshot_step("crop_screenshot"));
         assert!(!is_screenshot_step("snapshot"));
         assert!(!is_screenshot_step("click"));
     }
@@ -22787,6 +22727,23 @@ mod tests {
             Some(PathBuf::from("/tmp/crop-2.png")),
         );
 
+        // New controllers assign an independent step. Completion can follow a later start.
+        record_agent_progress_step(&mut steps, 3, "crop_screenshot", None);
+        record_agent_progress_step(&mut steps, 4, "click", None);
+        for _ in 0..2 {
+            record_agent_progress_step(
+                &mut steps,
+                3,
+                "crop_screenshot",
+                Some(PathBuf::from("/tmp/crop-3.png")),
+            );
+        }
+        assert_eq!(steps.len(), 4);
+        assert_eq!(
+            steps[&3].screenshot_path.as_deref(),
+            Some(Path::new("/tmp/crop-3.png"))
+        );
+        assert_eq!(steps[&4].screenshot_path, None);
         assert_eq!(steps[&1].action, "open");
         assert_eq!(steps[&1].screenshot_path, None);
         assert_eq!(steps[&2].action, "screenshot");
@@ -23440,11 +23397,6 @@ struct AgentStepEntry {
     screenshot_path: Option<PathBuf>,
 }
 
-fn is_screenshot_step(action: &str) -> bool {
-    let trimmed = action.trim();
-    trimmed.eq_ignore_ascii_case("screenshot") || trimmed.eq_ignore_ascii_case("capture")
-}
-
 type AgentProgressKey = (String, String, String);
 type AgentSteps = HashMap<AgentProgressKey, BTreeMap<u64, AgentStepEntry>>;
 type AgentStatus = HashMap<AgentProgressKey, String>;
@@ -23502,7 +23454,7 @@ fn record_agent_progress_step(
 ) {
     let action = action.trim();
     if let Some(existing) = steps.get_mut(&step) {
-        // crop_screenshot reuses the current step number; never overwrite a
+        // Legacy crop events can reuse the current step number; never overwrite a
         // snapshot/screenshot step's label or image with a follow-up crop event.
         if action.eq_ignore_ascii_case("crop_screenshot")
             && !existing.action.is_empty()

@@ -4184,9 +4184,11 @@ pub(crate) fn normalize_screenshot_path_key(raw: &str) -> String {
     without_scheme.replace('\\', "/").to_lowercase()
 }
 
-fn is_subagent_screenshot_step(action: &str) -> bool {
+pub(super) fn is_screenshot_step(action: &str) -> bool {
     let trimmed = action.trim();
-    trimmed.eq_ignore_ascii_case("screenshot") || trimmed.eq_ignore_ascii_case("capture")
+    trimmed.eq_ignore_ascii_case("screenshot")
+        || trimmed.eq_ignore_ascii_case("capture")
+        || trimmed.eq_ignore_ascii_case("crop_screenshot")
 }
 
 fn resolve_subagent_card_counts(
@@ -4220,7 +4222,7 @@ fn resolve_subagent_card_counts(
                     continue;
                 }
                 merged_step_numbers.insert(step);
-                if is_subagent_screenshot_step(action)
+                if is_screenshot_step(action)
                     && let Some(path) = rec
                         .get("screenshot_path")
                         .and_then(|v| v.as_str())
@@ -10222,6 +10224,18 @@ mod tests {
             resolve_subagent_card_counts(&running_tc, Some(&live)),
             (Some(5), 2)
         );
+
+        let mut resumed = running_tc.clone();
+        resumed.result = Some(json!({
+            "step_records": [
+                { "step": 1, "action": "screenshot", "screenshot_path": "/runs/shot-1.png" },
+                { "step": 2, "action": "crop_screenshot", "screenshot_path": "/runs/crop-2.png" }
+            ]
+        }));
+        assert_eq!(resolve_subagent_card_counts(&resumed, None), (Some(2), 2));
+        resumed.result.as_mut().unwrap()["screenshots"] =
+            json!(["/runs/shot-1.png", "/runs/crop-2.png"]);
+        assert_eq!(resolve_subagent_card_counts(&resumed, None), (Some(2), 2));
 
         let completed_tc = ToolCallItem {
             invocation_id: "inv1".into(),

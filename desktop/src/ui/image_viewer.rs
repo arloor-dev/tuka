@@ -710,7 +710,7 @@ pub fn subagent_step_shot_key(prefix: &str, step: u64) -> String {
 }
 
 /// Builds gallery items for a subagent's inline step screenshots, summary markdown
-/// images, and remaining bottom screenshot paths in visual order.
+/// images, and legacy screenshots not assigned to a step.
 pub fn collect_subagent_images_with_steps(
     prefix: &str,
     step_screenshots: &[(u64, String, PathBuf)],
@@ -1729,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_step_screenshots_before_summary_and_bottom_gallery() {
+    fn collects_step_screenshots_before_summary_and_legacy_shots() {
         let api = ApiClient::new(DaemonEndpoint {
             base_url: "http://127.0.0.1:18080".into(),
             token: "tok".into(),
@@ -1752,6 +1752,7 @@ mod tests {
         assert_eq!(items[0].title, "第 02 步 · screenshot");
         assert_eq!(items[1].title, "SummaryShot");
         assert_eq!(items[2].title, "crop-2.png");
+        assert_eq!(items[2].key, "agent:inv1:call1:shot:0");
     }
 
     #[test]

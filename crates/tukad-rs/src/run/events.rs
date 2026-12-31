@@ -193,6 +193,11 @@ fn publish_child(
     };
     match activity.signal {
         Signal::ToolStarted(_) => send(progress, json!({"step":task.step,"action":task.action})),
+        Signal::ToolFinished(..) => {
+            if let Some(shot) = activity.screenshot {
+                send(progress, shot);
+            }
+        }
         Signal::Compacting { .. } | Signal::CompactionFailed(_) => {
             send(compact, json!({"compaction":activity.compaction}));
         }

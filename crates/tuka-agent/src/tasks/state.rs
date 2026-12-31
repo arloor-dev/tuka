@@ -100,6 +100,9 @@ pub(super) struct Job {
     pub live_usage: Usage,
     #[serde(skip)]
     pub child_revision: u64,
+    // Child calls can finish out of order. Only keep in-flight capture IDs, never arguments.
+    #[serde(skip)]
+    pub pending_shots: HashMap<CallId, usize>,
     // Only malformed UTF-8 needs a separate lossless representation.
     #[serde(default)]
     pub binary: [Option<String>; 2],
@@ -371,6 +374,7 @@ impl State {
             client_report: None,
             live_usage: Usage::default(),
             child_revision: 0,
+            pending_shots: HashMap::new(),
             binary: Default::default(),
         };
         let receipt = job.receipt();

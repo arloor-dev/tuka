@@ -13,6 +13,95 @@ fn task_identity_matches_control_drivers() {
     }
 }
 
+#[test]
+fn running_capture_results_patch_their_own_steps_only() {
+    let book = TaskBook::load(scope(), None).unwrap();
+    let id = book
+        .edit(|b| {
+            let id = reserve(&mut b.state, 0);
+            b.state.jobs.get_mut(&id).unwrap().view.tool = "browser_agent".into();
+            Ok(id)
+        })
+        .unwrap();
+    let child = Scope {
+        session: id.0.clone(),
+        app: Device::Browser.agent().into(),
+        agent: Device::Browser.agent().into(),
+        ..scope()
+    };
+    let ctx = RunContext {
+        scope: &child,
+        origin: Origin::default(),
+        run: &RunId("child".into()),
+        cancel: &CancellationToken::new(),
+        turn_cancel: None,
+    };
+    let snapshot = || {
+        book.subagent_updates(std::slice::from_ref(&id))
+            .unwrap()
+            .remove(0)
+    };
+    for (key, action) in [
+        ("a", "screenshot"),
+        ("b", "screenshot"),
+        ("c", "screenshot"),
+        ("d", "eval"),
+    ] {
+        book.observe(
+            &ctx,
+            &Signal::ToolStarted(&Call {
+                id: CallId(key.into()),
+                name: "agent_browser".into(),
+                arguments: json!({"args":[action,"private"]}).to_string(),
+            }),
+        );
+    }
+    let before = snapshot();
+    let finish = |key: &str, aborted: bool, body: Value| {
+        book.observe(
+            &ctx,
+            &Signal::ToolFinished(
+                &Output {
+                    id: CallId(key.into()),
+                    name: "agent_browser".into(),
+                    body: body.to_string(),
+                    media: vec![],
+                    aborted,
+                },
+                if aborted {
+                    Outcome::Interrupted
+                } else {
+                    Outcome::Continue
+                },
+            ),
+        );
+    };
+    let shot = json!({"screenshot_path":"/runs/shot-2.png","stdout":"private"});
+    finish("b", false, shot.clone());
+    finish("b", false, shot.clone());
+    finish("c", true, shot.clone());
+    finish("d", false, shot);
+    finish("a", false, json!({"error":"failed"}));
+    let after = snapshot();
+    assert_eq!(after["completed"], false);
+    assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+    let result = &after["result"];
+    assert_eq!(result["steps"], 4);
+    assert_eq!(result["action"], "eval");
+    assert_eq!(result["screenshots"], json!(["/runs/shot-2.png"]));
+    assert_eq!(
+        result["step_records"][1]["screenshot_path"],
+        "/runs/shot-2.png"
+    );
+    assert!(!result.to_string().contains("private"));
+    assert_eq!(
+        book.client_result("run0", "model0", "call0")
+            .unwrap()
+            .as_ref(),
+        Some(result)
+    );
+}
+
 #[tokio::test]
 async fn running_coding_siblings_overlap_and_survive_rebind_and_unrelated_stop() {
     use tokio::sync::{mpsc, oneshot};
