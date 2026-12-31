@@ -1446,16 +1446,13 @@ fn aligned_cell(align: CellAlign) -> gpui::Div {
     }
 }
 
-const WORKSPACE_URL_CACHE_MAX: usize = 512;
-const WORKSPACE_URL_MISS_TTL: Duration = Duration::from_secs(3);
+const LOCAL_URL_CACHE_MAX: usize = 512;
+const LOCAL_URL_MISS_TTL: Duration = Duration::from_secs(3);
 
-type WorkspaceFileUrlCache = HashMap<(String, Option<String>, String), (Option<Url>, Instant)>;
-type ExternalMarkdownCache = HashMap<PathBuf, (bool, Instant)>;
+type LocalFileUrlCache = HashMap<(String, Option<String>, String, bool), (Option<Url>, Instant)>;
 
 thread_local! {
-    static WORKSPACE_FILE_URL_CACHE: RefCell<WorkspaceFileUrlCache> =
-        RefCell::new(HashMap::new());
-    static EXTERNAL_MARKDOWN_CACHE: RefCell<ExternalMarkdownCache> =
+    static LOCAL_FILE_URL_CACHE: RefCell<LocalFileUrlCache> =
         RefCell::new(HashMap::new());
 }
 
@@ -1464,69 +1461,68 @@ fn has_sensitive_path_segment(path: &Path) -> bool {
         let Some(seg) = c.as_os_str().to_str() else {
             return false;
         };
-        matches!(
-            seg.to_ascii_lowercase().as_str(),
-            ".ssh"
-                | ".gnupg"
-                | ".aws"
-                | ".azure"
-                | ".kube"
-                | ".docker"
-                | ".password-store"
-                | "keychains"
-                | ".pki"
-                | ".gcloud"
-        )
+        let lower = seg.to_ascii_lowercase();
+        let name = lower.trim_end_matches([' ', '.']);
+        name.starts_with(".env.")
+            || matches!(
+                name,
+                ".env"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".git"
+                    | "credentials"
+                    | "id_rsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".azure"
+                    | ".kube"
+                    | ".docker"
+                    | ".password-store"
+                    | "keychains"
+                    | ".pki"
+                    | ".gcloud"
+            )
     })
 }
 
-fn can_preview_external_markdown_file(path: &Path) -> bool {
-    if !path.is_absolute()
-        || !is_markdown_file_path(path)
-        || has_sensitive_path_segment(path)
-    {
-        return false;
-    }
-    let now = Instant::now();
-    let cached = EXTERNAL_MARKDOWN_CACHE.with(|cache| {
-        let map = cache.borrow();
-        map.get(path).and_then(|(allowed, ts)| {
-            if *allowed || now.duration_since(*ts) < WORKSPACE_URL_MISS_TTL {
-                Some(*allowed)
-            } else {
-                None
-            }
-        })
-    });
-    if let Some(hit) = cached {
-        return hit;
-    }
-
-    let allowed = std::fs::canonicalize(path).is_ok_and(|canonical| {
-        canonical.is_file()
-            && is_markdown_file_path(&canonical)
-            && !has_sensitive_path_segment(&canonical)
-    });
-    EXTERNAL_MARKDOWN_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        if map.len() >= WORKSPACE_URL_CACHE_MAX {
-            map.clear();
-        }
-        map.insert(path.to_path_buf(), (allowed, now));
-    });
-    allowed
+// Outside the workspace, allow regular local documents, not credentials or launchers.
+// Validate both the displayed name and the symlink target before caching a URL.
+fn ordinary_local_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    !has_sensitive_path_segment(path)
+        && !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "exe"
+                | "com"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "lnk"
+                | "url"
+                | "command"
+                | "app"
+                | "desktop"
+                | "webloc"
+                | "p12"
+                | "pfx"
+                | "key"
+                | "pem"
+        )
 }
 
-pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
-    workspace_file_url_with_base(root, None, reference)
-}
-
-pub(crate) fn workspace_file_url_with_base(
+pub(crate) fn local_file_url(
     root: &str,
     base_dir: Option<&str>,
     reference: &str,
+    inline_image: bool,
 ) -> Option<Url> {
-    if root.is_empty() || reference.is_empty() || reference.starts_with(['#', '?']) {
+    if root == "\0remote" || reference.is_empty() || reference.starts_with(['#', '?']) {
         return None;
     }
     let normalized_base = base_dir
@@ -1537,11 +1533,12 @@ pub(crate) fn workspace_file_url_with_base(
         root.to_string(),
         normalized_base.map(str::to_owned),
         reference.to_string(),
+        inline_image,
     );
-    let cached = WORKSPACE_FILE_URL_CACHE.with(|cache| {
+    let cached = LOCAL_FILE_URL_CACHE.with(|cache| {
         let map = cache.borrow();
         map.get(&cache_key).and_then(|(url, ts)| {
-            if url.is_some() || now.duration_since(*ts) < WORKSPACE_URL_MISS_TTL {
+            if url.is_some() || now.duration_since(*ts) < LOCAL_URL_MISS_TTL {
                 Some(url.clone())
             } else {
                 None
@@ -1552,10 +1549,10 @@ pub(crate) fn workspace_file_url_with_base(
         return hit;
     }
 
-    let resolved = resolve_workspace_file_url_with_base(root, normalized_base, reference);
-    WORKSPACE_FILE_URL_CACHE.with(|cache| {
+    let resolved = resolve_local_file_url(root, normalized_base, reference, inline_image);
+    LOCAL_FILE_URL_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if map.len() >= WORKSPACE_URL_CACHE_MAX {
+        if map.len() >= LOCAL_URL_CACHE_MAX {
             map.clear();
         }
         map.insert(cache_key, (resolved.clone(), now));
@@ -1585,17 +1582,49 @@ fn markdown_file_url(root: &str, reference: &str) -> Option<Url> {
     (url.scheme() == "file" && url.host_str().is_none() && url.query().is_none()).then_some(url)
 }
 
-fn resolve_workspace_file_url_with_base(
+fn resolve_local_file_url(
     root: &str,
     base_dir: Option<&str>,
     reference: &str,
+    inline_image: bool,
 ) -> Option<Url> {
-    let canonical_root = std::fs::canonicalize(root).ok()?;
+    // The workspace supplies a base for relative links, not a sandbox for local previews.
+    let canonical_root = std::fs::canonicalize(root).ok();
     let try_dir = |dir: &str| -> Option<Url> {
         let url = markdown_file_url(dir, reference)?;
         let path = url.to_file_path().ok()?;
-        let canonical_file = std::fs::canonicalize(path).ok()?;
-        (canonical_file.is_file() && canonical_file.starts_with(&canonical_root)).then_some(url)
+        if !path.is_absolute() || is_unc_or_protocol_relative(&path.to_string_lossy()) {
+            return None;
+        }
+        let target = std::fs::canonicalize(&path).ok()?;
+        if !target.is_file() {
+            return None;
+        }
+        if canonical_root
+            .as_ref()
+            .is_some_and(|root| target.starts_with(root))
+        {
+            return Some(url);
+        }
+        if !ordinary_local_file(&path)
+            || !ordinary_local_file(&target)
+            || (is_markdown_file_path(&path) && !is_markdown_file_path(&target))
+        {
+            return None;
+        }
+        // Inline images are read without a click. Do not auto-load arbitrary files as images.
+        if inline_image
+            && image::ImageFormat::from_path(&target).is_err()
+            && !target
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz")
+                })
+        {
+            return None;
+        }
+        Some(url)
     };
     let is_abs_or_file_url = Path::new(reference).is_absolute()
         || Url::parse(reference).is_ok_and(|u| u.scheme() == "file");
@@ -1733,9 +1762,9 @@ pub(crate) fn safe_markdown_url_with_base(
     match Url::parse(reference) {
         Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Some(url),
         Ok(url) if url.scheme() == "mailto" && !url.path().is_empty() => Some(url),
-        Ok(url) if url.scheme() == "file" => workspace_file_url_with_base(root, base_dir, reference),
+        Ok(url) if url.scheme() == "file" => local_file_url(root, base_dir, reference, false),
         Ok(_) if !Path::new(reference).is_absolute() => None,
-        _ => workspace_file_url_with_base(root, base_dir, reference),
+        _ => local_file_url(root, base_dir, reference, false),
     }
 }
 
@@ -1752,7 +1781,7 @@ pub struct MarkdownLinkTarget {
     pub copy_text: String,
     /// Verified URL safe to open via `cx.open_url(...)`.
     pub open_url: Option<String>,
-    /// Verified existing workspace path safe to reveal via `cx.reveal_path(...)`.
+    /// Verified existing local path safe to reveal via `cx.reveal_path(...)`.
     pub reveal_path: Option<PathBuf>,
     /// Whether this target can be opened directly in the right-sidebar Markdown preview.
     pub can_preview_markdown: bool,
@@ -1940,13 +1969,13 @@ pub(crate) fn resolve_markdown_link_with_base(
             .to_file_path()
             .ok()?
     };
-    let can_preview_markdown = can_preview_external_markdown_file(&path);
+    // Unresolved or protected local paths are copy-only.
     Some(MarkdownLinkTarget {
         kind: MarkdownLinkKind::File,
         copy_text: path.to_string_lossy().into_owned(),
         open_url: None,
         reveal_path: None,
-        can_preview_markdown,
+        can_preview_markdown: false,
         fallback_preview_path: None,
     })
 }
@@ -2296,12 +2325,13 @@ fn render_inline_image(
     alt: &str,
     url: &str,
     workspace_root: &str,
+    base_dir: Option<&str>,
     api: &ApiClient,
     on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
     let shown = if alt.is_empty() { url } else { alt }.to_string();
-    let resolved = resolve_markdown_image_source(url, workspace_root, api);
+    let resolved = resolve_markdown_image_source(url, workspace_root, base_dir, api);
     let fallback = format!("图片加载失败：{shown}");
 
     match resolved {
@@ -2491,6 +2521,7 @@ fn render_inline_spans(
                 alt,
                 url,
                 workspace_root,
+                base_dir,
                 api,
                 on_preview_image,
                 cx,
@@ -2567,13 +2598,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("satellite map.png"), []).unwrap();
         let root_text = root.to_str().unwrap();
-        let image = workspace_file_url(root_text, "./satellite%20map.png").unwrap();
+        let image = local_file_url(root_text, None, "./satellite%20map.png", true).unwrap();
         assert_eq!(
             image.to_file_path().unwrap(),
             root.join("satellite map.png")
         );
-        assert!(workspace_file_url(root_text, "../outside.png").is_none());
-        assert!(workspace_file_url(root_text, "https://example.com/map.png").is_none());
+        assert!(local_file_url(root_text, None, "../outside.png", true).is_none());
+        assert!(local_file_url(root_text, None, "https://example.com/map.png", true).is_none());
         assert!(safe_markdown_url(root_text, image.as_str()).is_some());
         std::fs::remove_file(root.join("satellite map.png")).unwrap();
         std::fs::remove_dir(root).unwrap();
@@ -2795,9 +2826,7 @@ mod tests {
             rel_file
         );
         let absolute_copy = resolve_markdown_link_for_menu("", absolute).unwrap();
-        assert_eq!(absolute_copy.copy_text, rel_file.copy_text);
-        assert!(absolute_copy.open_url.is_none());
-        assert!(absolute_copy.reveal_path.is_none());
+        assert_eq!(absolute_copy, rel_file);
 
         let hash_path = sub_dir.join("report#1.md");
         std::fs::write(&hash_path, []).unwrap();
@@ -2828,7 +2857,7 @@ mod tests {
             Some(std::fs::canonicalize(&sub_dir).unwrap())
         );
 
-        // Outside-workspace file path is still copyable, while open_url & reveal_path stay blocked.
+        // Missing files remain copyable, but cannot be opened or revealed.
         let outside_path = root.parent().unwrap().join("outside").join("archive.dmg");
         let outside_url = Url::from_file_path(&outside_path).unwrap();
         let outside =
@@ -2948,28 +2977,27 @@ mod tests {
         assert!(png.open_url.is_some());
         assert!(!png.can_preview_markdown);
 
-        // Outside-workspace Markdown files can be previewed in the sidebar,
-        // while OS open_url & reveal_path remain restricted to the workspace.
+        // Ordinary local files can also be opened and revealed outside the workspace.
         let escaped_ref = format!("../../tuka-outside-{}.md", std::process::id());
         let escaped = resolve_markdown_link_with_base(root_str, Some(docs_str), &escaped_ref)
             .expect("outside markdown target");
         assert_eq!(Path::new(&escaped.copy_text), outside);
-        assert!(escaped.open_url.is_none());
-        assert!(escaped.reveal_path.is_none());
+        assert!(escaped.open_url.is_some());
+        assert_eq!(escaped.reveal_path.as_ref(), Some(&outside));
         assert!(escaped.can_preview_markdown);
 
         let outside_abs = resolve_markdown_link_with_base(root_str, None, outside.to_str().unwrap())
             .expect("absolute outside markdown");
         assert_eq!(PathBuf::from(&outside_abs.copy_text), outside);
-        assert!(outside_abs.open_url.is_none());
-        assert!(outside_abs.reveal_path.is_none());
+        assert!(outside_abs.open_url.is_some());
+        assert_eq!(outside_abs.reveal_path.as_ref(), Some(&outside));
         assert!(outside_abs.can_preview_markdown);
 
         let outside_file_url = Url::from_file_path(&outside).unwrap();
         let outside_from_url =
             resolve_markdown_link_with_base(root_str, None, outside_file_url.as_str())
                 .expect("file url outside markdown");
-        assert!(outside_from_url.open_url.is_none());
+        assert!(outside_from_url.open_url.is_some());
         assert!(outside_from_url.can_preview_markdown);
 
         // Relative links inside an outside-workspace Markdown document resolve against its dir,
@@ -2995,7 +3023,7 @@ mod tests {
         )
         .expect("relative link inside outside markdown");
         assert_eq!(PathBuf::from(&outside_rel.copy_text), outside_sibling);
-        assert!(outside_rel.open_url.is_none());
+        assert!(outside_rel.open_url.is_some());
         assert!(outside_rel.can_preview_markdown);
 
         let outside_missing = resolve_markdown_link_with_base(
@@ -3006,23 +3034,24 @@ mod tests {
         .expect("missing outside markdown");
         assert!(!outside_missing.can_preview_markdown);
 
-        let outside_non_md = resolve_markdown_link_with_base(
-            root_str,
-            outside_dir.to_str(),
-            "./notes.txt",
-        )
-        .expect("outside non-markdown");
-        assert!(outside_non_md.open_url.is_none());
+        let outside_non_md =
+            resolve_markdown_link_with_base(root_str, outside_dir.to_str(), "./notes.txt")
+                .expect("outside non-markdown");
+        assert!(outside_non_md.open_url.is_some());
+        assert_eq!(outside_non_md.reveal_path.as_ref(), Some(&outside_txt));
         assert!(!outside_non_md.can_preview_markdown);
 
-        let outside_sensitive = resolve_markdown_link_with_base(
-            root_str,
-            None,
-            outside_ssh_md.to_str().unwrap(),
-        )
-        .expect("sensitive outside markdown");
+        let outside_sensitive =
+            resolve_markdown_link_with_base(root_str, None, outside_ssh_md.to_str().unwrap())
+                .expect("sensitive outside markdown");
         assert!(outside_sensitive.open_url.is_none());
         assert!(!outside_sensitive.can_preview_markdown);
+        for name in [".env", "secret.pem", "start.command", "open.lnk"] {
+            let protected = outside_dir.join(name);
+            std::fs::write(&protected, []).unwrap();
+            let link = resolve_markdown_link_for_menu(root_str, protected.to_str().unwrap()).unwrap();
+            assert!(link.open_url.is_none() && link.reveal_path.is_none(), "{name}");
+        }
 
         #[cfg(unix)]
         {

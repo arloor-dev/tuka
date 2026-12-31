@@ -3,7 +3,7 @@ use crate::markdown::incremental::{IncrementalMarkdownDoc, InlineSpan, MdBlock};
 use crate::state::session_vm::{SessionViewModel, TurnSegment};
 use crate::ui::a11y::{a11y_label, named_id};
 use crate::ui::image_cache::{TukaImageCache, lookup_image_dimensions};
-use crate::ui::markdown_view::workspace_file_url;
+use crate::ui::markdown_view::local_file_url;
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, DispatchPhase, Entity, FocusHandle, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -456,7 +456,10 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn normalize_subagent_screenshot_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let stripped = if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
         let rest = &trimmed[7..];
         let b = rest.as_bytes();
         // Strip leading slash before Windows drive letters like `/C:/...`.
@@ -497,11 +500,12 @@ fn is_subagent_screenshot_path(raw: &str) -> bool {
             || run_dir.eq_ignore_ascii_case("computer-runs"))
 }
 
-/// Resolves a Markdown image URL (tuka-media, /api/chat/media, http(s), workspace file,
+/// Resolves a Markdown image URL (tuka-media, /api/chat/media, http(s), local file,
 /// or durable subagent screenshot) into a GPUI [`ImageSource`] and an optional external-open target.
 pub fn resolve_markdown_image_source(
     url: &str,
     workspace_root: &str,
+    base_dir: Option<&str>,
     api: &ApiClient,
 ) -> Option<(ImageSource, Option<String>)> {
     let trimmed = url.trim();
@@ -525,17 +529,16 @@ pub fn resolve_markdown_image_source(
         Some((api.authenticated_workspace_file_url(evidence).into(), None))
     } else if api.remote.is_some() {
         Some((api.authenticated_workspace_file_url(trimmed).into(), None))
-    } else if let Some(path) =
-        workspace_file_url(workspace_root, trimmed).and_then(|u| u.to_file_path().ok())
-    {
-        let target = path.to_string_lossy().into_owned();
-        Some((path.into(), Some(target)))
     } else if is_subagent_screenshot_path(trimmed) {
         let normalized = normalize_subagent_screenshot_path(trimmed);
         let auth = api.authenticated_workspace_file_url(&normalized);
         Some((auth.into(), Some(normalized)))
     } else {
-        None
+        let path = local_file_url(workspace_root, base_dir, trimmed, true)?
+            .to_file_path()
+            .ok()?;
+        let target = path.to_string_lossy().into_owned();
+        Some((path.into(), Some(target)))
     }
 }
 
@@ -629,7 +632,7 @@ fn collect_inline_images(
     for (idx, span) in spans.iter().enumerate() {
         if let InlineSpan::Image { alt, url } = span
             && let Some((source, open_target)) =
-                resolve_markdown_image_source(url, workspace_root, api)
+                resolve_markdown_image_source(url, workspace_root, None, api)
         {
             let title = if alt.trim().is_empty() {
                 url.rsplit('/').next().unwrap_or(url).to_string()
@@ -1756,6 +1759,69 @@ mod tests {
     }
 
     #[test]
+    fn previews_local_images_outside_the_workspace_and_in_the_gallery() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: String::new(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        let downloads = temp.path().join("Downloads");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&downloads).unwrap();
+        let root = workspace.to_str().unwrap();
+        let path = downloads.join("示意图 1.png");
+        image::RgbImage::new(24, 16).save(&path).unwrap();
+        let raw = path.to_str().unwrap();
+        let url = reqwest::Url::from_file_path(&path).unwrap();
+        for (base, reference) in [
+            (None, raw),
+            (None, url.as_str()),
+            (None, "../Downloads/示意图%201.png"),
+            (downloads.to_str(), "示意图 1.png"),
+        ] {
+            let (source, target) =
+                resolve_markdown_image_source(reference, root, base, &api).unwrap();
+            assert_eq!(target.as_deref(), Some(raw));
+            let ImageSource::Resource(gpui::Resource::Path(local)) = source else {
+                panic!("local images must not use the daemon or image proxy")
+            };
+            assert_eq!(
+                crate::ui::image_cache::probe_local_image_dimensions(&local),
+                Some((24, 16))
+            );
+        }
+        let doc = IncrementalMarkdownDoc::from_complete(&format!("![示意图]({raw})"));
+        let items = collect_markdown_images("answer", &doc, root, &api);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].open_target.as_deref(), Some(raw));
+        assert!(resolve_markdown_image_source(raw, "", None, &api).is_some());
+        assert!(resolve_markdown_image_source(raw, "\0remote", None, &api).is_none());
+
+        let notes = downloads.join("notes.txt");
+        std::fs::write(&notes, "not an image").unwrap();
+        let text = notes.to_str().unwrap();
+        assert!(local_file_url(root, None, text, false).is_some());
+        assert!(resolve_markdown_image_source(text, root, None, &api).is_none());
+        let private = downloads.join(".ssh").join("private.png");
+        std::fs::create_dir(private.parent().unwrap()).unwrap();
+        std::fs::copy(&path, &private).unwrap();
+        assert!(
+            resolve_markdown_image_source(private.to_str().unwrap(), root, None, &api).is_none()
+        );
+        #[cfg(unix)]
+        {
+            let alias = workspace.join("alias.png");
+            std::os::unix::fs::symlink(private, &alias).unwrap();
+            assert!(
+                resolve_markdown_image_source(alias.to_str().unwrap(), root, None, &api).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn resolves_macos_subagent_screenshot_paths_with_spaces_without_double_encoding() {
         let api = ApiClient::new(DaemonEndpoint {
             base_url: "http://127.0.0.1:18080".into(),
@@ -1769,7 +1835,7 @@ mod tests {
 
         for candidate in [raw_path, encoded_path, file_uri] {
             let (source, open_target) =
-                resolve_markdown_image_source(candidate, "", &api).expect("should resolve");
+                resolve_markdown_image_source(candidate, "", None, &api).expect("should resolve");
             assert_eq!(open_target.as_deref(), Some(raw_path));
             let rendered_uri = match source {
                 ImageSource::Resource(gpui::Resource::Uri(uri)) => uri.to_string(),
@@ -1807,7 +1873,7 @@ mod tests {
         let evidence = "/__tuka_async__/afede9b4-4588-43a3-98bb-ca1e6be14a51/ca306c74-8048-4124-b199-82202943c71b/9175bfd5-9a6f-4958-bfe7-99594dd7b8b3.png";
         for candidate in [evidence, &format!("file://{evidence}")] {
             let (source, open_target) =
-                resolve_markdown_image_source(candidate, "", &api).expect("should resolve");
+                resolve_markdown_image_source(candidate, "", None, &api).expect("should resolve");
             assert_eq!(open_target, None);
             let uri = match source {
                 ImageSource::Resource(gpui::Resource::Uri(uri)) => uri.to_string(),
