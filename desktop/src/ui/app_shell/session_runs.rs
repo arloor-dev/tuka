@@ -3,6 +3,24 @@ use crate::api::client::session_runs::operation;
 use crate::state::session_runs::{Item, Projections, Snapshot};
 use serde_json::json;
 
+pub(super) enum RunNotice {
+    Run(String),
+    // A rejected submission has no run. An idle read cannot dismiss it.
+    Request(String),
+}
+
+impl RunNotice {
+    pub(super) fn failure(code: &str, message: &str) -> Option<String> {
+        (code != "cancelled" && !message.trim().is_empty()).then(|| message.to_owned())
+    }
+
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Run(message) | Self::Request(message) => message,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SharedRuns {
     #[cfg(feature = "timeline-bench")]
@@ -173,6 +191,18 @@ enum RunUpdate {
     None,
 }
 
+// An active run supersedes the previous failure even on reattachment. A
+// whole retry can also occur between reads. A queue edit is not a retry.
+fn notice_superseded(old: Option<&Snapshot>, snap: &Snapshot) -> bool {
+    snap.active.is_some()
+        || old.is_some_and(|s| {
+            s.history_epoch != snap.history_epoch
+                || s.last_finish_at != snap.last_finish_at
+                || s.last_run_error.as_ref().map(|e| &e.run_id)
+                    != snap.last_run_error.as_ref().map(|e| &e.run_id)
+        })
+}
+
 fn run_update(old: Option<&Snapshot>, snap: &Snapshot, following: bool) -> RunUpdate {
     let run_changed = old.and_then(|s| s.active.as_ref()).map(|r| &r.run_id)
         != snap.active.as_ref().map(|r| &r.run_id);
@@ -204,6 +234,40 @@ fn run_update(old: Option<&Snapshot>, snap: &Snapshot, following: bool) -> RunUp
 }
 
 impl TukaApp {
+    pub(super) fn set_run_notice(&mut self, sid: &str, message: Option<String>) -> bool {
+        self.chat_models.switch_back.remove(sid);
+        if let Some(tab) = self.right_wb.side_chat_tabs.get_mut(sid) {
+            let changed = tab.error != message;
+            tab.error = message;
+            changed
+        } else if let Some(message) = message {
+            self.run_notices
+                .insert(sid.to_owned(), RunNotice::Run(message));
+            true
+        } else {
+            self.run_notices.remove(sid).is_some()
+        }
+    }
+
+    pub(super) fn reconcile_run_notice(
+        &mut self,
+        sid: &str,
+        running: bool,
+        error: Option<&ErrorView>,
+    ) {
+        // Legacy servers can omit lastRunError even for a failed run.
+        if !running
+            && (matches!(self.run_notices.get(sid), Some(RunNotice::Request(_)))
+                || error.is_none() && !self.api.shared_runs())
+        {
+            return;
+        }
+        let message = error
+            .filter(|_| !running)
+            .and_then(|e| RunNotice::failure(&e.code, &e.message));
+        self.set_run_notice(sid, message);
+    }
+
     // Both panes consume the same read-only transport. Keep the receiver on the
     // view so replacing a stream also closes its bounded background producer.
     pub(super) fn follow_session(
@@ -369,11 +433,7 @@ impl TukaApp {
                                 }
                                 RunStreamMessage::Error(err) if err.code != "cancelled" => {
                                     reload = err.code != "transport_error";
-                                    if let Some(st) = this.right_wb.side_chat_tabs.get_mut(&sid) {
-                                        st.error = Some(err.message);
-                                    } else {
-                                        this.run_notices.insert(sid.clone(), err.message);
-                                    }
+                                    this.set_run_notice(&sid, Some(err.message));
                                 }
                                 _ => (),
                             }
@@ -733,6 +793,7 @@ impl TukaApp {
                     && snap.active.is_none()
                     && old.is_none_or(|s| s.active.is_some());
                 let running = snap.active.is_some();
+                let superseded = notice_superseded(old, &snap);
                 let stopping = snap.active.as_ref().is_some_and(|a| a.phase == "stopping");
                 let compacting = snap
                     .active
@@ -788,6 +849,14 @@ impl TukaApp {
                     this.shared.reset_runs.remove(&sid);
                 }
                 let mut changed = !same;
+                if superseded {
+                    let message = this.shared.snapshots.0[&sid]
+                        .last_run_error
+                        .as_ref()
+                        .filter(|_| !running)
+                        .and_then(|e| RunNotice::failure(&e.code, &e.message));
+                    changed |= this.set_run_notice(&sid, message);
+                }
                 if compacting {
                     changed |= this.compacting_sessions.insert(sid.clone());
                 } else {
@@ -1148,17 +1217,23 @@ impl TukaApp {
         let snapshot = self.shared.snapshots.0.get(sid);
         // Detail and the live stream also show a notice next to the failed
         // turn. Keep queue controls visible without repeating its explanation.
-        let notice = if sid == self.current_vm.session_id {
-            self.run_notices.get(sid)
+        let (running, notice) = if sid == self.current_vm.session_id {
+            (
+                self.current_vm.running,
+                self.run_notices.get(sid).map(RunNotice::message),
+            )
         } else {
             self.right_wb
                 .side_chat_tabs
                 .get(sid)
-                .and_then(|st| st.error.as_ref())
+                .map_or((false, None), |st| (st.vm.running, st.error.as_deref()))
         };
         let last_error = snapshot
+            .filter(|s| enabled && !running && s.active.is_none())
             .and_then(|s| s.last_run_error.as_ref())
-            .filter(|e| enabled && (e.message.is_empty() || notice != Some(&e.message)));
+            .filter(|e| {
+                e.code != "cancelled" && (e.message.is_empty() || notice != Some(e.message.as_str()))
+            });
         let mut pending = self
             .shared
             .pending
@@ -1514,6 +1589,56 @@ impl TukaApp {
         });
         (vm.title == expected, sidebar, !vm.session_id.is_empty() && !vm.running)
     }
+
+    pub(crate) fn replay_notice_step(&mut self, step: usize, cx: &mut Context<Self>) -> bool {
+        let sid = &self.current_vm.session_id;
+        let Some(snap) = self.shared.snapshots.0.get(sid) else {
+            return false;
+        };
+        let notice = self.run_notices.get(sid);
+        let message = match step {
+            0 if snap.active.is_none() && !self.session_loading => "native-quota",
+            1 if snap
+                .last_run_error
+                .as_ref()
+                .is_some_and(|e| e.code == "rate_limited")
+                && notice.is_some_and(|n| n.message().contains("额度"))
+                && !self.session_loading =>
+            {
+                "native-recover"
+            }
+            2 if snap.active.is_some() && self.current_vm.running => {
+                assert!(
+                    notice.is_none(),
+                    "previous failure still shown during retry"
+                );
+                return true;
+            }
+            3 if snap.active.is_none() && !self.current_vm.running && !self.session_loading => {
+                assert!(
+                    snap.last_run_error.is_none() && notice.is_none(),
+                    "failure after recovery"
+                );
+                return true;
+            }
+            _ => return false,
+        };
+        self.submit_shared_request(
+            RunSSERequest {
+                session_id: Some(sid.clone()),
+                message: message.into(),
+                project_id: None,
+                mode: None,
+                model: None,
+                chat_model: None,
+                images: vec![],
+                files: vec![],
+            },
+            false,
+            cx,
+        );
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1526,6 +1651,45 @@ mod tests {
             "../../../../testdata/session-runs/v1/expected/snapshot.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn run_notices_follow_attempts_not_queue_edits_or_error_codes() {
+        let mut failed = snapshot();
+        let error = failed.last_run_error.as_mut().unwrap();
+        error.code = "no_compaction_savings".into();
+        error.message = "压缩失败".into();
+        let mut next = failed.clone();
+        next.revision += 1;
+        next.queue.clear();
+        assert!(!notice_superseded(Some(&failed), &next));
+
+        // No active poll between two failures, even with the same error code.
+        next.last_run_error.as_mut().unwrap().run_id = "retry".into();
+        assert!(notice_superseded(Some(&failed), &next));
+        next.last_run_error = None;
+        assert!(notice_superseded(Some(&failed), &next));
+        let idle = next.clone();
+        next.last_finish_at += 1;
+        assert!(notice_superseded(Some(&idle), &next));
+        next = idle.clone();
+        next.history_epoch += 1;
+        assert!(notice_superseded(Some(&idle), &next));
+
+        next.active = Some(Attempt {
+            run_id: "active".into(),
+            kind: "manual_compaction".into(),
+            phase: "running".into(),
+            can_steer: false,
+        });
+        assert!(notice_superseded(None, &next));
+        assert!(notice_superseded(Some(&next), &next));
+        assert_eq!(
+            RunNotice::failure("future_error", "失败").as_deref(),
+            Some("失败")
+        );
+        assert!(RunNotice::failure("cancelled", "已取消").is_none());
+        assert!(RunNotice::failure("internal", " ").is_none());
     }
 
     #[test]

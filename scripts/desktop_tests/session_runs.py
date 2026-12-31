@@ -44,6 +44,14 @@ class Model(BaseHTTPRequestHandler):
         opening = next((s for s in ("native-title-first", "native-body-first") if prompt.endswith(s)), None)
         if title:
             prompt = ""  # Do not interpret auxiliary input as a chat fixture command.
+        if prompt == "native-quota":
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"code":"insufficient_quota","message":"fixture"}}')
+            return
+        if prompt == "native-recover":
+            time.sleep(1.5)  # Leave the active retry observable before it settles.
         if prompt in ("hold", "steer-hold"):
             select.select([self.connection], [], [], 600)
             return

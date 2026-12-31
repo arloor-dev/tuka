@@ -92,6 +92,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod session_runs;
+use session_runs::RunNotice;
 mod async_cards;
 mod chat_models;
 mod connections;
@@ -463,7 +464,7 @@ pub struct TukaApp {
     current_vm: SessionViewModel,
     compacting_sessions: HashSet<String>,
     rolling_back_sessions: HashSet<String>,
-    run_notices: HashMap<String, String>,
+    run_notices: HashMap<String, RunNotice>,
     expanded_thinking: HashSet<String>,
     work: work_panel::WorkPanel,
     expanded_tools: HashSet<String>,
@@ -4061,6 +4062,7 @@ impl TukaApp {
                                     }
                                     for st in this.right_wb.side_chat_tabs.values_mut() {
                                         if st.session_id.as_deref() == Some(sid) {
+                                            st.error = None;
                                             st.vm.running = true;
                                         }
                                     }
@@ -4071,7 +4073,7 @@ impl TukaApp {
                                     if evt.payload["source"] == "manual_compaction" {
                                         this.compacting_sessions.insert(sid.to_owned());
                                     }
-                                    this.run_notices.remove(sid);
+                                    this.set_run_notice(sid, None);
                                     this.running_sessions.insert(sid.to_string());
                                     this.ensure_active_session_metadata(sid.to_string(), cx);
                                     if this.current_vm.session_id == sid
@@ -4240,7 +4242,9 @@ impl TukaApp {
                                         if let Some(error) = error.filter(|e| failed && !e.message.trim().is_empty()) {
                                             this.run_notices
                                                 .entry(sid.to_string())
-                                                .or_insert(error.message);
+                                                .or_insert(RunNotice::Run(error.message));
+                                        } else if !failed {
+                                            this.set_run_notice(sid, None);
                                         }
                                         if this.current_vm.session_id == sid {
                                             this.current_vm.running = false;
@@ -5942,19 +5946,13 @@ impl TukaApp {
                             this.pending_steers
                                 .insert(sid.clone(), detail.pending_steers);
                         }
+                        if !dirty {
+                            this.reconcile_run_notice(&sid, is_running, detail.last_run_error.as_ref());
+                        }
                         if !is_running {
                             this.running_sessions.remove(&sid);
                             this.cancelling_sessions.remove(&sid);
-                            if let Some(error) = detail.last_run_error {
-                                // No window may have been listening when this turn failed.
-                                // Keep any newer, more specific live notice and don't drain
-                                // the outbox simply because the user opened a failed turn.
-                                if error.code != "cancelled" && !error.message.trim().is_empty() {
-                                    this.run_notices
-                                        .entry(sid.clone())
-                                        .or_insert(error.message);
-                                }
-                            } else if !dirty {
+                            if detail.last_run_error.is_none() && !dirty {
                                 this.send_next_queued_message(sid.clone(), cx);
                             }
                         }
@@ -6432,6 +6430,7 @@ impl TukaApp {
                     match msg {
                         RunStreamMessage::Session(_) if !accepted => {
                             accepted = true;
+                            this.set_run_notice(&sid, None);
                             if token.load(std::sync::atomic::Ordering::Acquire) {
                                 let (api, sid) = (api.clone(), sid.clone());
                                 this.rt.spawn(async move {
@@ -6783,7 +6782,6 @@ impl TukaApp {
                                     ..Default::default()
                                 },
                             );
-                            this.run_notices.insert(sid, e.message.clone());
                         }
                     }
                     if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
@@ -6900,7 +6898,12 @@ impl TukaApp {
                                 }
                                 clear_reply_banner(&mut this.action_banners, &sid);
                                 if !was_cancelled {
-                                    this.run_notices.insert(sid.clone(), err.message.clone());
+                                    let notice = if accepted && err.code != "model_switch_context_exceeded" {
+                                        RunNotice::Run(err.message.clone())
+                                    } else {
+                                        RunNotice::Request(err.message.clone())
+                                    };
+                                    this.run_notices.insert(sid.clone(), notice);
                                 }
                                 if (was_cancelled
                                     || err.code == "transport_error" && this.api.remote.is_some())
@@ -7849,11 +7852,11 @@ impl TukaApp {
                 }
                 if let Err(err) = result {
                     this.compacting_sessions.remove(&sid);
-                    this.run_notices.insert(sid.clone(), err.to_string());
+                    this.run_notices.insert(sid.clone(), RunNotice::Request(err.to_string()));
                     this.send_next_queued_message(sid, cx);
                 } else {
                     this.running_sessions.insert(sid.clone());
-                    this.run_notices.remove(&sid);
+                    this.set_run_notice(&sid, None);
                     if this.current_vm.session_id == sid
                         && !this.current_vm.running
                         && !this.session_loading
@@ -14375,7 +14378,7 @@ impl TukaApp {
         let theme = cx.theme();
         self.run_notices
             .get(&self.current_vm.session_id)
-            .map(|message| {
+            .map(|notice| {
                 chat_content_column()
                     .pb_4()
                     .child(
@@ -14388,7 +14391,7 @@ impl TukaApp {
                             .gap_2()
                             .rounded_md()
                             .bg(theme.danger.opacity(0.12))
-                            .child(div().flex_1().min_w_0().text_sm().child(message.clone()))
+                            .child(div().flex_1().min_w_0().text_sm().child(notice.message().to_owned()))
                             .when_some(
                                 self.chat_models
                                     .switch_back
@@ -14773,7 +14776,7 @@ impl TukaApp {
                                             this.cancelling_sessions.remove(&sid);
                                             this.pending_steers.remove(&sid);
                                             this.message_queue.clear_session(&sid);
-                                            this.run_notices.remove(&sid);
+                                            this.set_run_notice(&sid, None);
                                             resolve_pending_question_state(
                                                 &mut this.pending_questions,
                                                 &mut this.question_drafts,

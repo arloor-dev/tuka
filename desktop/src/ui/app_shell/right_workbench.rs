@@ -3520,8 +3520,8 @@ impl TukaApp {
                             st.chat_model = detail.chat_model.clone();
                         }
                         st.error = detail.last_run_error
-                            .filter(|e| !e.message.trim().is_empty())
-                            .map(|e| e.message);
+                            .filter(|_| !detail.running)
+                            .and_then(|e| RunNotice::failure(&e.code, &e.message));
                         st.apply_replay(vm);
                         if detail.pending_steers.is_empty() {
                             this.pending_steers.remove(&sid);

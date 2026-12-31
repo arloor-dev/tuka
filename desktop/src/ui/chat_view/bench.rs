@@ -1940,7 +1940,21 @@ async fn drive(
                         assert!(Instant::now() < deadline, "{title}: header={header} sidebar={sidebar} finished={finished}");
                     }
                 }
-                println!("PASS: native shared queue paused and edited; header and sidebar updated in both title orders");
+                for step in 0..4 {
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    loop {
+                        executor.timer(Duration::from_millis(50)).await;
+                        if cx.update(|w, cx| {
+                            w.refresh();
+                            w.draw(cx).clear(cx);
+                            app.update(cx, |app, cx| app.replay_notice_step(step, cx))
+                        }).unwrap() {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "run notice recovery stalled at step {step}");
+                    }
+                }
+                println!("PASS: native shared queue paused and edited; header and sidebar updated in both title orders; quota notice cleared on retry");
                 cx.update(|_, cx| cx.quit()).unwrap();return;
             }
             if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("async-client") {
