@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 pub struct Settings {
     pub(crate) headless: bool,
     pub(crate) sidecar: bool,
+    pub external_managed_restart: bool,
     key_file: Option<PathBuf>,
     pub(crate) mcp: Option<Arc<tuka_tools::mcp::Administration>>,
     pub(crate) oauth: Arc<tuka_provider::oauth::Accounts>,
@@ -90,6 +91,14 @@ fn fields(v: &Value, names: &[&str]) -> Value {
 }
 
 impl Settings {
+    pub(crate) fn remote_config(&self) -> Value {
+        let mut c = self.file["remoteAccess"].clone();
+        if self.headless {
+            c["enabled"] = json!(c["headlessEnabled"] == true);
+            c["tunnel"]["enabled"] = json!(c["tunnel"]["headlessEnabled"] == true);
+        }
+        c
+    }
     pub fn mcp_administration(&self) -> Option<std::sync::Weak<tuka_tools::mcp::Administration>> {
         self.mcp.as_ref().map(Arc::downgrade)
     }
@@ -132,6 +141,7 @@ impl Settings {
         Ok(Self {
             headless,
             sidecar,
+            external_managed_restart: false,
             key_file: None,
             roles: json!({}),
             env,
@@ -255,7 +265,7 @@ impl Settings {
         let secret = text(fs, "appSecret");
         view["feishu"] = json!({"appId":text(fs,"appId"),"hasAppSecret":!secret.is_empty(),"appSecretMasked":remote::masked(secret),
             "allowUnboundDm":fs["allowUnboundDm"]==true,"allowedGroupChatIds":fs["allowedGroupChatIds"].as_array().cloned().unwrap_or_default()});
-        view["remoteAccess"] = remote::view(&self.file["remoteAccess"]);
+        view["remoteAccess"] = remote::view(&self.remote_config());
         view["revision"] = json!(self.revision());
         view["subagentModels"] = self.roles.clone();
         view["webSearch"] = self.search_view();
@@ -267,9 +277,7 @@ impl Settings {
                 )
                 .collect::<Vec<_>>()
         );
-        if !self.headless
-            && let Ok(status) = self.oauth.status()
-        {
+        if let Ok(status) = self.oauth.status() {
             view["openAiOAuth"] = status
         }
         view["dataDir"] = json!(self.dir);
@@ -492,7 +500,7 @@ impl Settings {
             let config = self.provider_config(id);
             let item = &config;
             if id == "openai" && text(item, "authMode") == "chatgpt_oauth" {
-                if !self.headless && self.oauth.credentials()?.is_some() {
+                if self.oauth.credentials()?.is_some() {
                     routes.push(self.oauth_provider()?)
                 }
                 continue;
@@ -706,9 +714,7 @@ impl Host {
             }
         }
         let initial = settings.clone();
-        if !settings.headless {
-            crate::tunnel::provision(&mut settings.file)?;
-        }
+        crate::tunnel::provision(&mut settings.file)?;
         if settings.file != initial.file {
             settings.save(&initial, &store)?;
         }
@@ -832,19 +838,20 @@ impl Host {
     pub(crate) fn remote_token(&self, rotate: bool) -> Result<Value> {
         let profiles = self.profiles();
         let before = profiles.settings.as_ref().ok_or(Error::Denied)?;
-        let old = &before.file["remoteAccess"];
+        let old = &before.remote_config();
         if !rotate && text(old, "token").len() >= 32 {
             return Ok(old.clone());
         }
         let mut next = before.clone();
         next.file["remoteAccess"]["token"] = json!(remote::token()?);
-        let config = next.file["remoteAccess"].clone();
+        let config = next.remote_config();
         let next = next.prepare(&self.local)?;
         next.settings
             .as_ref()
             .ok_or(Error::Config)?
             .save(before, &self.store)?;
         self.publish_profiles(next);
+        self.runs.publish("instance_settings_changed", Value::Null);
         Ok(config)
     }
 }

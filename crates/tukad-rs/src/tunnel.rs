@@ -5,10 +5,25 @@ use crate::remote::field;
 mod identity;
 mod transport;
 use identity::Identity;
-pub(crate) use identity::{provision, update};
+pub(crate) use identity::{provision, public, update};
 use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
+pub(crate) fn display_pin(t: &Value) -> &str {
+    let pin = field(t, "instanceId");
+    if pin.len() == 64
+        && pin
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        pin
+    } else {
+        ""
+    }
+}
+pub(crate) fn relay_url(t: &Value) -> String {
+    identity::normalize(field(t, "relayUrl")).unwrap_or_default()
+}
 const HANDSHAKE: Duration = Duration::from_secs(15);
 pub(crate) struct Config {
     pub pin: Arc<str>,
@@ -62,11 +77,13 @@ impl Host {
         let unchanged = current
             .as_ref()
             .is_some_and(|run| run.revision == revision && !run.cancel.is_cancelled());
+        status["tunnel"]["enabled"] = json!(t["enabled"] == true);
         if unchanged {
             status["tunnel"] = view["tunnel"].clone();
         } else {
             if let Some(old) = current.take() {
                 old.cancel.cancel();
+                self.remote.discard_pair();
             }
             if t["enabled"] == true {
                 match Config::read(c).and_then(|cfg| Ok((cfg.identity.tls()?, cfg))) {
@@ -89,9 +106,13 @@ impl Host {
                     Err(_) => {
                         status["tunnel"]["state"] = json!("error");
                         status["tunnel"]["lastError"] =
-                            json!("加密中继身份或地址无效，请重新保存配置启用 V2 公网中继");
+                            json!("加密中继配置无效，请核对地址，身份损坏时从备份恢复");
                     }
                 }
+            } else if !Identity::read(t).is_ok_and(|i| i.pin == field(t, "instanceId")) {
+                status["tunnel"]["state"] = json!("error");
+                status["tunnel"]["instanceId"] = json!("");
+                status["tunnel"]["lastError"] = json!("中继身份损坏，请从备份恢复配置");
             }
         }
         *view = status.clone();
@@ -151,4 +172,45 @@ impl Host {
             .await;
         }
     }
+}
+
+/// Started explicitly by scripts/test-headless-relay.py. This separate test
+/// process is the only service in the fixture which trusts the private test CA.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "orchestrated by test-headless-relay.py"]
+async fn live_relay_host() {
+    let headless = match std::env::var("TUKA_TEST_RELAY_MODE").as_deref() {
+        Ok("desktop") => false,
+        Ok("headless") => true,
+        _ => panic!("expected an explicit Relay test mode"),
+    };
+    let dir = std::path::PathBuf::from(std::env::var_os("TUKA_TEST_HOST_DIR").unwrap())
+        .canonicalize()
+        .unwrap();
+    let mut settings = settings::Settings::service(
+        &dir,
+        Some(dir.parent().unwrap().join("workspace")),
+        None,
+        headless,
+        false,
+    )
+    .unwrap();
+    settings.external_managed_restart = headless;
+    let creds = tuka_store::desktop::Credentials::new(None, "", "").unwrap();
+    let store = Store::desktop(&dir, &creds).unwrap();
+    let token = std::env::var("TUKA_DAEMON_TOKEN").unwrap();
+    let h = Host::desktop(Arc::new(store), settings, &token).unwrap();
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _primary =
+        crate::discovery::Endpoint::publish(&dir, socket.local_addr().unwrap(), &token, &h, false)
+            .unwrap();
+    h.start_remote().await.unwrap();
+    let _endpoint = if headless {
+        Some(h.start_relay_control(&dir).await.unwrap())
+    } else {
+        None
+    };
+    h.serve(socket).await.unwrap();
+    h.shutdown().await.unwrap();
 }

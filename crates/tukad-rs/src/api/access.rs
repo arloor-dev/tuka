@@ -20,10 +20,17 @@ pub(super) struct Caller {
     pub mcp: bool,
     pub lease: Option<Lease>,
     pub paired: bool,
+    pub lan: bool,
 }
 impl Caller {
     pub fn direct(&self) -> bool {
         self.manager && !self.local
+    }
+    pub fn manages_product(&self, h: &Host) -> bool {
+        self.manager && h.profiles().settings.is_some()
+    }
+    pub fn shares_lan(&self, h: &Host) -> bool {
+        self.manages_product(h) && (self.local && h.local.managed || self.lan)
     }
     fn check(&self, path: &str, h: &Host) -> bool {
         let path = path.strip_prefix("/api/chat").unwrap_or(path);
@@ -36,15 +43,15 @@ impl Caller {
         {
             return self.local && h.local.managed;
         }
-        if path == "/remote/token/rotate" && self.paired {
-            return false;
+        if path == "/remote/token/rotate" {
+            return self.shares_lan(h);
         }
         if path.starts_with("/remote/")
             || path.starts_with("/weixin/")
             || path.starts_with("/auth/openai/")
             || path == "/instance/restart"
         {
-            return self.manager && h.local.managed;
+            return self.manages_product(h);
         }
         if path.starts_with("/terminals")
             || matches!(
@@ -105,6 +112,7 @@ fn authorized(h: &Host, req: &Request, source: Source) -> Reply<Caller> {
             manager: true,
             mcp: h.local.permissions.mcp,
             paired: true,
+            lan: false,
             lease: Some(lease),
         });
     }
@@ -146,6 +154,7 @@ fn authorized(h: &Host, req: &Request, source: Source) -> Reply<Caller> {
             manager: false,
             mcp: false,
             paired: false,
+            lan: remote,
             lease,
         });
     }
@@ -165,6 +174,7 @@ fn authorized(h: &Host, req: &Request, source: Source) -> Reply<Caller> {
         mcp: h.local.permissions.mcp && plain,
         lease,
         paired: false,
+        lan: remote,
     })
 }
 

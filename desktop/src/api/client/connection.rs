@@ -1102,6 +1102,7 @@ mod tests {
         let api = p.connect(key.clone()).await?;
         let c = api.caps();
         assert!(c.can("restartEngine") && c.can("editSettings") && !c.instance_id.is_empty());
+        assert!(api.can_share_lan() && api.can_rotate_remote_token());
         assert_eq!(local.capabilities(false).await?.instance_id, c.instance_id);
         api.update_endpoint(local.endpoint());
         assert!(api.endpoint().base_url == format!("http://{addr}"));
@@ -1110,6 +1111,7 @@ mod tests {
         wrong.expected = id();
         assert!(wrong.connect(key.clone()).await.is_err());
         let page = api.directories(root.to_str().unwrap(), "").await?;
+        assert_eq!(page.breadcrumbs.last().unwrap().path, page.current);
         assert!(page.entries.iter().any(|e| e.name == "项目 A"));
         assert!(!page.entries.iter().any(|e| e.name == "data"));
         let project = api
@@ -1169,7 +1171,13 @@ mod tests {
                 &initial.revision,
             )
             .await?;
-        assert!(needed);
+        // Product settings publish the new profile immediately, before any restart.
+        assert!(!needed);
+        assert_eq!(updated.memory.enabled, !initial.memory.enabled);
+        assert_eq!(
+            local.get_settings().await?.memory.enabled,
+            updated.memory.enabled
+        );
         assert_ne!(initial.revision, updated.revision);
         assert!(
             api.update_settings(
@@ -1335,7 +1343,7 @@ mod isolation {
         std::fs::create_dir_all(root.join("project"))?;
         use std::process::Stdio;
         use tokio::io::AsyncBufReadExt;
-        let mut child = tokio::process::Command::new(binary)
+        let mut child = tokio::process::Command::new(&binary)
             .kill_on_drop(true)
             .args([
                 "--headless",
@@ -1373,13 +1381,56 @@ mod isolation {
         assert_eq!(c.mode, "headless");
         assert!(
             c.can("editSettings")
-                && !c.can("manageOAuth")
-                && !c.can("manageWeixin")
-                && !c.can("manageRemoteAccess")
+                && c.can("manageOAuth")
+                && c.can("manageWeixin")
+                && c.can("manageRemoteAccess")
+                && c.can("browseDirectories")
+                && !c.can("manageMcp")
+                && !c.can("restartEngine")
         );
+        assert!(!api.can_share_lan() && !api.can_rotate_remote_token());
+        assert!(api.reveal_remote_token().await.is_err());
+        assert!(api.rotate_remote_token().await.is_err());
         assert!(api.restart_engine().await.is_err());
+        let initial = api.get_settings().await?;
+        assert_eq!(initial.remote_access.tunnel.instance_id.len(), 64);
+        assert!(initial.remote_access.tunnel.devices.is_empty());
+        let (status, _, _) = tokio::try_join!(
+            api.get_remote_status(),
+            api.get_weixin_status(),
+            api.get_feishu_status()
+        )?;
+        assert!(!status.enabled && status.tunnel.state == "disabled");
+        // LAN has its own credentials; rotating them must not invalidate the primary.
+        api.update_settings(
+            json!({"remoteAccess": {
+                "enabled": true, "addr": "127.0.0.1:0",
+                "tunnel": {"enabled": false, "relayUrl": ""}
+            }}),
+            &initial.revision,
+        )
+        .await?;
+        let lan_link = tokio::process::Command::new(&binary)
+            .args(["lan", "pair", "--data-dir"])
+            .arg(root.join("data"))
+            .output()
+            .await?;
+        anyhow::ensure!(lan_link.status.success(), "lan pair failed");
+        let (_, url, key) = crate::targets::pairing(std::str::from_utf8(&lan_link.stdout)?)?;
+        let lan = Profile {
+            id: id(),
+            transport: Transport::Direct(url),
+            expected: c.instance_id.clone(),
+            ..p.clone()
+        };
+        let second = lan.connect(key.clone()).await?;
+        assert!(second.can_share_lan() && second.can_rotate_remote_token());
+        second.rotate_remote_token().await?;
+        assert!(lan.connect(key).await.is_err());
+        assert!(api.endpoint().token == token);
         let settings = api.get_settings().await?;
-        assert!(!settings.revision.is_empty());
+        assert_eq!(settings.revision, second.get_settings().await?.revision);
+        assert_ne!(settings.revision, initial.revision);
         if std::env::var_os("TUKA_TEST_SSH_CONFIG").is_some() {
             p.id = id();
             p.expected = c.instance_id;

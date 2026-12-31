@@ -66,6 +66,9 @@ impl Devices {
     }
 }
 impl Remote {
+    pub(crate) fn discard_pair(&self) {
+        self.devices.lock().unwrap().pending = None;
+    }
     pub fn pair(&self, pin: &str, ttl: Duration) -> Result<String> {
         let pair = token()?;
         self.devices.lock().map_err(|_| Error::Storage)?.pending =
@@ -146,5 +149,52 @@ impl Remote {
         devices.stop();
         devices.grants = Some(BTreeMap::new());
         devices.save(dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pair_expiry_replacement_and_lease_isolation() {
+        let r = Remote::new(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = json!({"token":"t".repeat(40)});
+        r.update_auth(&root);
+        let pin = "b".repeat(64);
+        let credential = |code: String| format!("t2.{pin}.{code}.{}", "c".repeat(64));
+        let issue = |ttl| credential(r.pair(&pin, ttl).unwrap());
+        let auth = |s: &str| r.device(dir, &pin, s, "unknown");
+        assert!(auth(&issue(Duration::ZERO)).is_err());
+        let ttl = Duration::from_secs(10);
+        let old = issue(ttl);
+        let a = issue(ttl);
+        assert!(auth(&old).is_err());
+        let first = auth(&a).unwrap();
+        let id = r
+            .list(dir, None)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let b = issue(ttl);
+        let second = auth(&b).unwrap();
+        let next = issue(ttl);
+        r.discard_pair();
+        assert!(auth(&next).is_err());
+        r.list(dir, Some(&id)).unwrap();
+        assert!(first.cancel.is_cancelled());
+        assert!(!second.cancel.is_cancelled());
+        assert!(auth(&a).is_err());
+        assert!(auth(&b).is_ok());
+        let pending = issue(ttl);
+        let restarted = Remote::new(None);
+        restarted.update_auth(&root);
+        assert!(restarted.device(dir, &pin, &b, "Android").is_ok());
+        assert!(restarted.device(dir, &pin, &pending, "Android").is_err());
     }
 }

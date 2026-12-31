@@ -85,6 +85,10 @@ flowchart LR
 
 [直连监听](../crates/tukad-rs/src/remote.rs)使用 `remote_router`，[中继隧道](../crates/tukad-rs/src/tunnel/transport.rs)使用 `paired_router`。两者与本机入口共用 [API 路由表](../crates/tukad-rs/src/api.rs)，按来源区分身份和权限。独立运行的 `tukad` 不一定具备桌面版的全部入口；客户端应读取目标的 `GET /api/chat/capabilities`，区分服务能力 `features` 与当前身份的 `permissions`。
 
+产品无头服务保留 `mode=headless`。`--addr` 主监听与独立 LAN 分别校验主凭据和共享 Token；两者的 `Tuka-Instance` 管理请求及 V2 设备 Bearer 可管理实例设置、模型、OAuth、渠道、项目和远程访问，终端另受开关控制。普通 Bearer 不因此升级为管理员。仅 LAN 管理连接可以使用自身 Token 分享 LAN、轮换共享凭据（`shareLan` / `rotateRemoteToken`）；SSH 不分享临时转发地址。实际配对和设备管理由目标本机执行，不向远端开放 MCP 管理或图形操控。
+
+无头 CLI 使用[独立回环控制口](../crates/tukad-rs/src/api/remote_access/local.rs)，核对实例、启动代次、PID 和每次启动更换的凭据。控制口只提供接入所需操作，不代理通用 API。`remoteAccess.headlessEnabled` 和 `remoteAccess.tunnel.headlessEnabled` 独立于桌面开关，缺省均关闭；两种启动方式复用同一档案内的中继身份和授权记录。
+
 ### AI 助手页面的并发读取
 
 同一页面内，只复用**仍在执行、且结果归属与参数完全相同**的读取，不在 HTTP 客户端或 Repository 按 URL 合并，也不缓存已完成的响应。普通重复触发复用当前请求；数据变更通知在对应请求结束后补读一次；写后强刷直接发起新读，旧结果不能覆盖新状态。写操作、命令校验和实时流独立执行。
@@ -131,7 +135,7 @@ flowchart LR
 | 入口 | 如何执行 | 结果回到哪里 |
 | --- | --- | --- |
 | 桌面端、Android | 提交普通消息，独立读取运行快照与增量 | 有权访问该会话的客户端可重新连接，断开流不取消运行 |
-| 飞书 WebSocket、微信 iLink 长轮询 | 渠道在进程内提交，调度器领取后交回原渠道执行；无头模式不加载微信 | 按原聊天及线程或联系人投递，跨端答题不会更换目标 |
+| 飞书 WebSocket、微信 iLink 长轮询 | 桌面托管与无头服务均在进程内提交，调度器领取后交回原渠道执行 | 按原聊天及线程或联系人投递，跨端答题不会更换目标 |
 | 定时任务 | 每次触发绑定独立会话，由调度执行器处理 | 结果保存在该会话，按绑定状态推送到渠道 |
 
 [Queue](../crates/tuka-store/src/queue.rs) 保存待发、领取、版本与回执；[RunCoordinator](../crates/tukad-rs/src/run/coordinator.rs) 按会话调度。一次业务运行可跨多个执行段。实时引导更新当前轮，`ask_user` 按已提交的断点接续，模型内部续答不会领取下一条普通消息。
@@ -278,7 +282,8 @@ macOS / Windows 桌面版新建会话库默认加密，既有明文库需显式�
 ├── desktop-ui.json              # 桌面端主题、侧栏/检视器开关与窗口位置记忆
 ├── desktop.lock / desktop.pid   # 单实例进程锁
 ├── relay-devices.json           # 已配对设备授权摘要，不含一次性配对码
-├── computer-endpoint.json       # Loopback 地址与令牌（供外部 CLI/MCP 动态发现，0600）
+├── relay-endpoint.json          # 无头本机控制口与临时凭据（私有，退出时清理）
+├── computer-endpoint.json       # 主监听地址与凭据（私有；无头主监听不具备本机权限）
 ├── browser-extension/           # 自动生成的 Tuka Browser Bridge MV3 扩展（含本地令牌）
 ├── sessions/
 │   ├── tuka.db                  # SQLite WAL 主数据库（会话、队列、项目、定时任务、媒体索引）

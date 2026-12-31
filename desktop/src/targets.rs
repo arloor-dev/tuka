@@ -81,6 +81,16 @@ impl Capabilities {
     pub fn can(&self, key: &str) -> bool {
         self.permissions.get(key) == Some(&true)
     }
+    // Older desktop targets only had a LAN listener for direct management.
+    // For headless, the primary credential must never be treated as a LAN token.
+    pub fn can_manage_lan_token(&self, permission: &str) -> bool {
+        self.can("manageRemoteAccess")
+            && self
+                .permissions
+                .get(permission)
+                .copied()
+                .unwrap_or(self.mode == "desktop")
+    }
 }
 #[derive(Default, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -620,6 +630,21 @@ pub struct Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lan_token_permissions_fail_closed_except_for_legacy_desktop() {
+        let mut caps = Capabilities::default();
+        caps.mode = "desktop".into();
+        assert!(!caps.can_manage_lan_token("shareLan"));
+        caps.permissions.insert("manageRemoteAccess".into(), true);
+        assert!(caps.can_manage_lan_token("rotateRemoteToken"));
+        caps.permissions.insert("shareLan".into(), false);
+        assert!(!caps.can_manage_lan_token("shareLan"));
+        caps.mode = "headless".into();
+        assert!(!caps.can_manage_lan_token("rotateRemoteToken"));
+        caps.permissions.insert("rotateRemoteToken".into(), true);
+        assert!(caps.can_manage_lan_token("rotateRemoteToken"));
+        assert!(!caps.can_manage_lan_token("shareLan"));
+    }
     #[test]
     fn legacy_profile_is_smart_and_policy_does_not_change_credentials() {
         let mut profile: Profile = serde_json::from_str(

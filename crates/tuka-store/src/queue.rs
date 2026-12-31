@@ -763,6 +763,25 @@ impl Queue {
     pub fn sessions(&self) -> Result<Vec<Scope>> {
         self.store.scopes(&self.app, &self.user, &self.agent)
     }
+    /// A parked question can outlive its in-memory worker. Check all lanes
+    /// in one read snapshot without loading queues or expiring edit leases.
+    pub fn busy_for_restart(&self) -> Result<bool> {
+        self.store
+            .reader()?
+            .query_row(
+                "SELECT EXISTS(
+                SELECT 1 FROM lanes l JOIN scopes s ON s.id=l.scope
+                WHERE s.app=? AND s.user=? AND s.agent=? AND (
+                    json_type(CAST(l.state AS TEXT),'$.active')='object'
+                    OR json_type(CAST(l.state AS TEXT),'$.waiting')='object'
+                    OR (json_type(CAST(l.state AS TEXT),'$.early')='object'
+                        AND json_extract(CAST(l.state AS TEXT),'$.early.answer') IS NULL)
+                ))",
+                params![self.app, self.user, self.agent],
+                |r| r.get(0),
+            )
+            .map_err(database)
+    }
     /// Allocation precedes committing the first event. Only the public
     /// session (or a materialized standalone journal) is navigable.
     pub fn session_ready(&self, sid: &str) -> Result<bool> {

@@ -1,6 +1,6 @@
 # tuka-relay
 
-公网中继仅支持 V2。桌面端主动出站，无需开放入站端口。局域网监听与配对独立配置。
+公网中继仅支持 V2。桌面托管和无头 `tukad` 都主动出站，无需开放入站端口。局域网监听与配对独立配置。
 
 ## 接入与配对
 
@@ -10,6 +10,8 @@
 2. 按下文部署自建中继，再填写中继的 HTTPS 地址（例如 `https://relay.example.com`）。指纹已在白名单中时无需接入令牌；使用令牌鉴权时只填令牌值。留空会保留已存令牌，切换到白名单时请点击「清除令牌」并保存。更换服务时请同时更换或清除旧令牌。
 3. 开启并保存，连接后显示配对码。Android 和另一台桌面端均可使用。每个码只供一台设备首次认证，桌面端有效期 5 分钟，命令行 `tukad pair` 默认 4 小时，可指定 `--ttl 24h`。每次生成会覆盖未使用的旧码，未使用的码仅存于内存，重启 `tukad` 后失效。
 4. 在已配对设备列表中刷新或单独撤销授权。设备凭据独立，目标端在 `relay-devices.json` 中保存授权摘要、客户端类型和配对时间，最多 128 台。重置局域网访问 Token 会一并撤销所有中继设备。
+
+无头目标改用[目标机器 CLI](../docs/deployment.md#headless-relay)：`tukad relay status` 查看指纹及连接状态，`tukad relay enable --url https://relay.example.com` 开通，连接后运行 `tukad pair --ttl 30m`。`tukad relay devices` 列出设备，`tukad relay revoke <ID>` 单独撤销。`tukad relay disable` 断开中继，**不撤销**已有设备授权。
 
 ## 服务端配置
 

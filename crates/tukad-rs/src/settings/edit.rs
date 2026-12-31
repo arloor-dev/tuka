@@ -525,7 +525,8 @@ impl Settings {
         }
         if !input["remoteAccess"].is_null() {
             let p = &input["remoteAccess"];
-            let c = &mut self.file["remoteAccess"];
+            let mut effective = self.remote_config();
+            let c = &mut effective;
             patch(
                 c,
                 p,
@@ -535,6 +536,12 @@ impl Settings {
             )?;
             c["addr"] = json!(crate::remote::addr(c));
             c["publicBaseUrl"] = json!(text(c, "publicBaseUrl").trim_end_matches('/'));
+            if !p["addr"].is_null() && !crate::remote::safe_addr(crate::remote::addr(c))
+                || !p["publicBaseUrl"].is_null()
+                    && crate::remote::public_base(c) != text(c, "publicBaseUrl")
+            {
+                return Err(Error::Input);
+            }
             if p["hasAllowedOrigins"] == true || !p["allowedOrigins"].is_null() {
                 let mut origins = vec![];
                 if let Some(list) = p["allowedOrigins"].as_array() {
@@ -557,6 +564,24 @@ impl Settings {
             {
                 c["token"] = json!(crate::remote::token()?)
             }
+            if self.headless {
+                let old = &self.file["remoteAccess"];
+                // Reverse remote_config's projection. Only an explicit toggle
+                // may opt in a headless endpoint; preserve both desktop flags.
+                let persist_switch = |entry: &mut Value, prior: &Value, patch: &Value| {
+                    if let Some(enabled) = patch["enabled"].as_bool() {
+                        entry["headlessEnabled"] = json!(enabled);
+                    }
+                    if let Some(v) = prior.get("enabled") {
+                        entry["enabled"] = v.clone();
+                    } else if let Some(obj) = entry.as_object_mut() {
+                        obj.remove("enabled");
+                    }
+                };
+                persist_switch(c, old, p);
+                persist_switch(&mut c["tunnel"], &old["tunnel"], &p["tunnel"]);
+            }
+            self.file["remoteAccess"] = effective;
         }
         if !input["memory"].is_null() {
             patch(

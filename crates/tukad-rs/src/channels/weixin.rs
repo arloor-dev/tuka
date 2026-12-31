@@ -44,7 +44,7 @@ impl Host {
             .status
             .clone();
         Ok(if state.is_null() {
-            json!({"state":if self.local.managed{"unconfigured"}else{"disabled"},"bound":false})
+            json!({"state":if self.local.managed || self.headless(){"unconfigured"}else{"disabled"},"bound":false})
         } else {
             state
         })

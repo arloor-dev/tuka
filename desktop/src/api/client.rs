@@ -1945,12 +1945,20 @@ impl ApiClient {
         Ok(())
     }
 
+    pub fn can_share_lan(&self) -> bool {
+        self.remote.as_ref().is_none_or(|r| {
+            r.relay.is_none()
+                && matches!(r.profile.transport, crate::targets::Transport::Direct(_))
+                && r.caps.read().unwrap().can_manage_lan_token("shareLan")
+        })
+    }
+
     pub async fn reveal_remote_token(&self) -> Result<RemoteTokenReveal> {
         if let Some(r) = &self.remote {
             let crate::targets::Transport::Direct(base) = &r.profile.transport else {
                 anyhow::bail!("请在目标本机生成配对链接，SSH 本地转发端口不能分享")
             };
-            anyhow::ensure!(r.relay.is_none(), "请在目标本机生成加密配对码");
+            anyhow::ensure!(self.can_share_lan(), "请在目标本机生成配对链接");
             let token = self.endpoint().token;
             let mut url = reqwest::Url::parse("tuka://connect")?;
             url.query_pairs_mut()
@@ -1976,9 +1984,10 @@ impl ApiClient {
     }
 
     pub fn can_rotate_remote_token(&self) -> bool {
-        self.remote
-            .as_ref()
-            .is_none_or(|r| r.relay.is_none() && r.caps.read().unwrap().can("manageRemoteAccess"))
+        self.remote.as_ref().is_none_or(|r| {
+            r.relay.is_none()
+                && r.caps.read().unwrap().can_manage_lan_token("rotateRemoteToken")
+        })
     }
 
     pub async fn rotate_remote_token(&self) -> Result<RemoteTokenReveal> {
@@ -2007,7 +2016,7 @@ impl ApiClient {
                     .await?
                     .context("已轮换，系统凭据库更新失败，请在目标本机恢复配对")?;
             }
-            if matches!(r.profile.transport, crate::targets::Transport::Direct(_)) {
+            if self.can_share_lan() {
                 return self.reveal_remote_token().await;
             }
         }

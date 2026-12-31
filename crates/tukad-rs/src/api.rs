@@ -236,14 +236,26 @@ async fn capabilities(State(h): App, Extension(c): Extension<Caller>) -> Json<Va
         s => s,
     };
     let product = h.profiles().settings.is_some();
-    let desktop = c.manager && h.local.managed && product;
+    let manage = c.manages_product(&h);
+    let lan = c.shares_lan(&h);
     Json(
         json!({"app":APP,"instanceId":h.instance,"bootId":h.runs.shared.boot,"platform":platform,"mode":if h.local.managed{"desktop"}else{"headless"},"version":"0.2.0",
-        "permissions":{"useTerminal":c.manager&&h.terminals.enabled(),"editSettings":c.manager&&h.profiles().settings.is_some(),"manageMcp":c.local&&c.mcp&&h.profiles().settings.is_some(),"browseDirectories":c.manager&&(product||h.local.managed),"manageRemoteAccess":desktop,"manageOAuth":desktop,"manageWeixin":desktop,"restartEngine":c.manager&&h.restart_enabled()},
+        "permissions":{
+            "useTerminal": c.manager && h.terminals.enabled(),
+            "editSettings": manage,
+            "manageMcp": c.local && c.mcp && product,
+            "browseDirectories": c.manager && (product || h.local.managed),
+            "manageRemoteAccess": manage,
+            "manageOAuth": manage,
+            "manageWeixin": manage,
+            "rotateRemoteToken": lan,
+            "shareLan": lan,
+            "restartEngine": c.manager && h.restart_enabled()
+        },
         "features":{"sessionRunsV1":h.runs.queue.shared_runs(),"asyncTasksV1":h.local.permissions.delegate || h.local.permissions.command || h.local.permissions.control,"subagentTaskEventsV1":h.local.permissions.delegate || h.local.permissions.control,
         "manualCompaction":true,"artifactRestore":c.local&&h.local.managed && h.local.exports.is_some(),"recoveryV1":true,"reviewToolReceipts":h.local.managed,"askUser":h.local.permissions.interactive,"steer":true,"steerAttachmentsV1":true,
-        "remoteTerminal":h.terminals.enabled(),"remoteTerminalV2":true,"mediaThumbnails":true,"imageThumbnailsV2":true,"mediaTickets":true,"instanceManagementV1":true,"directoryBrowser":product||h.local.managed,"sideChatsV1":true,"mcpTools":c.mcp,"projects":product||h.local.managed,"workspaceFiles":true,"git":h.local.git.is_some(),
-        "computerAgent":h.local.controllers.supports(tuka_tools::control::Device::Computer),"browserAgent":h.local.controllers.supports(tuka_tools::control::Device::Browser),"memories":h.local.notebook.is_none()||h.live_local().permissions.memory,"memoryWrite":h.live_local().permissions.memory,"schedules":true,"weixin":h.local.managed,"feishu":true}}),
+        "remoteTerminal":h.terminals.enabled(),"remoteTerminalV2":true,"mediaThumbnails":true,"imageThumbnailsV2":true,"mediaTickets":!c.paired,"instanceManagementV1":true,"directoryBrowser":product||h.local.managed,"sideChatsV1":true,"mcpTools":c.mcp,"projects":product||h.local.managed,"workspaceFiles":true,"git":h.local.git.is_some(),
+        "computerAgent":h.local.controllers.supports(tuka_tools::control::Device::Computer),"browserAgent":h.local.controllers.supports(tuka_tools::control::Device::Browser),"memories":h.local.notebook.is_none()||h.live_local().permissions.memory,"memoryWrite":h.live_local().permissions.memory,"schedules":true,"weixin":product,"feishu":true}}),
     )
 }
 async fn settings_view(State(h): App, Extension(c): Extension<Caller>) -> Reply {
@@ -255,14 +267,7 @@ async fn settings_view(State(h): App, Extension(c): Extension<Caller>) -> Reply 
     {
         view["remoteAccess"]["tunnel"]["devices"] = devices;
     }
-    if s.headless {
-        view.as_object_mut().unwrap().remove("openAiOAuth");
-        view["remoteAccess"]
-            .as_object_mut()
-            .unwrap()
-            .remove("tunnel");
-    }
-    if !c.manager {
+    if !c.manages_product(&h) {
         for k in ["openAiOAuth", "thirdPartyResponses", "environmentOverrides"] {
             view.as_object_mut().unwrap().remove(k);
         }
@@ -286,12 +291,7 @@ async fn update_settings(
     let only_default = input
         .as_object()
         .is_some_and(|m| m.len() == 1 && m.contains_key("defaultModel"));
-    if h.headless()
-        && (!input["remoteAccess"].is_null() || input["openai"]["authMode"] == "chatgpt_oauth")
-    {
-        return Err(Error::Denied.into());
-    }
-    if !c.manager && !only_default {
+    if !c.manages_product(&h) && !only_default {
         return Err(Error::Denied.into());
     }
     let _guard = h.settings_gate.lock().await;

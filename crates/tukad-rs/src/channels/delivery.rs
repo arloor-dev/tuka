@@ -209,7 +209,7 @@ impl Host {
         };
         if let Some(route) = f.channel() {
             if route.platform == Platform::Weixin {
-                if !self.local.managed {
+                if !(self.local.managed || self.headless()) {
                     return Err(Error::Denied);
                 }
                 let a = self
@@ -248,7 +248,7 @@ impl Host {
                 send.fs =
                     super::feishu::Cards::start(self, sid, f, send.schedule.as_deref()).await?;
             }
-            if self.local.managed
+            if (self.local.managed || self.headless())
                 && let Some(a) = self.runs.queue.weixin()?
                 && !a.peer.is_empty()
                 && a.paused_until <= now_ms() as i64

@@ -5767,6 +5767,7 @@ pub enum RelayV2Action {
 
 pub struct RemotePanelState<'a> {
     pub is_remote: bool,
+    pub headless: bool,
     pub can_share_lan: bool,
     pub can_rotate_token: bool,
     pub enabled_draft: bool,
@@ -6572,7 +6573,11 @@ pub fn render_remote_panel<T: 'static>(
                 .border_color(theme.border.opacity(0.65))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("请在目标机器上生成中继配对码、查看或撤销已配对设备。下方命令也需在目标机器上执行。"),
+                .child(if state.headless {
+                    "在目标机器上以服务用户执行下方命令。使用自定义数据目录时请指定相同的 --data-dir。用 tukad relay devices 查看设备，tukad relay revoke <ID> 撤销授权。"
+                } else {
+                    "请在目标机器上生成中继配对码、查看或撤销已配对设备。下方命令也需在目标机器上执行。"
+                }),
         );
     } else {
         relay_form = relay_form.child(devices_section);
@@ -6678,7 +6683,7 @@ pub fn render_remote_panel<T: 'static>(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("可修改 --ttl，范围 1m–720h。桌面端和命令行共用一个配对名额，新码会覆盖未使用的旧码；重启应用后失效。"),
+                .child("可修改 --ttl，范围 1m–720h。每个码仅限一台设备，新码会覆盖未使用的旧码；重启引擎后失效。"),
         );
 
     let mut relay_card = render_section_card_with_header(
@@ -6878,13 +6883,21 @@ pub fn render_remote_panel<T: 'static>(
                 .w_full()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("目标机器的局域网配对码请在其本机「设置 → 远程访问」查看和生成。"),
+                .child(if state.headless {
+                    "启用监听后，在目标机器上运行 tukad lan pair 生成局域网配对链接。"
+                } else {
+                    "目标机器的局域网配对码请在其本机「设置 → 远程访问」查看和生成。"
+                }),
         );
     }
     let mut lan_card = render_section_card_with_header(
         "remote.listener",
         "局域网监听",
-        "同局域网直连（监听 0.0.0.0）；如需公网访问，反向代理与 HTTPS 证书需自行解决。",
+        if state.headless {
+            "这是独立的局域网监听，请选择与 --addr 主监听不同的端口。仅使用公网中继时无需开启。"
+        } else {
+            "同局域网直连（监听 0.0.0.0）；如需公网访问，反向代理与 HTTPS 证书需自行解决。"
+        },
         Some(lan_leading),
         Some(lan_header_badge),
         cx,

@@ -1495,11 +1495,16 @@ impl TukaApp {
 
     pub(super) fn request_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label = self.api.label();
+        let description = if self.api.caps().mode == "headless" {
+            "无头服务将退出，所有客户端会断开。请确认外部服务管理器会在正常退出后自动拉起，否则需在目标机器手动启动。运行中或等待答复时不会强制重启。"
+        } else {
+            "将短暂断开该实例所有客户端。运行中或等待答复时不会强制重启。"
+        };
         let entity = cx.weak_entity();
         window.open_alert_dialog(cx, move |a, _, _| {
             let entity = entity.clone();
             a.title(format!("重启「{label}」引擎？"))
-                .description("将短暂断开该实例所有客户端。运行中或等待答复时不会强制重启。")
+                .description(description)
                 .confirm()
                 .ok_text("重启引擎")
                 .cancel_text("取消")
@@ -2106,7 +2111,7 @@ impl TukaApp {
                                 .line_height(gpui::relative(1.45))
                                 .text_color(theme.muted_foreground)
                                 .child(
-                                    "在目标端「设置 → 远程访问 → 公网中继」或运行 tukad pair 生成一次性配对链接并粘贴到下方（若贴入局域网直连链接会自动切到直连页）。",
+                                    "在目标桌面的「设置 → 远程访问」生成链接，或在无头服务上用 tukad relay enable --url <中继地址> 启用后运行 tukad pair。将一次性链接粘贴到下方。",
                                 ),
                         )
                         .child(

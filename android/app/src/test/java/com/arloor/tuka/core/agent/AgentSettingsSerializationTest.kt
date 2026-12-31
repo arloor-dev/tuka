@@ -43,6 +43,24 @@ class AgentSettingsSerializationTest {
         assertEquals(TukaCapabilitiesPermissions(true, true, true, true), caps.permissions)
     }
 
+    @Test fun headlessRelayKeepsDeviceBearerWithManagementPermissions() {
+        val caps = json.decodeFromString<TukaCapabilitiesResponse>("""{
+            "mode":"headless","features":{"instanceManagementV1":true,"weixin":true},
+            "permissions":{"editSettings":true,"manageOAuth":true,"manageWeixin":true,
+                "manageRemoteAccess":true,"browseDirectories":true,"shareLan":false,
+                "rotateRemoteToken":false,"restartEngine":false}}""")
+        assertEquals("headless", caps.mode)
+        assertTrue(caps.permissions.editSettings && caps.permissions.manageOAuth)
+        assertFalse(caps.permissions.restartEngine)
+        val pin = "b".repeat(64)
+        val parsed = requireNotNull(parseTukaConnectUri(
+            "tuka://connect?name=server&pair=${"a".repeat(64)}&url=https%3A%2F%2Frelay.example%2Fi%2F$pin&v=2"
+        ))
+        val target = TukaTarget(name = "server", baseUrl = parsed.baseUrl, token = parsed.token)
+        assertTrue(target.isRelayV2)
+        assertTrue(target.authorization(manager = true) == "Bearer ${parsed.token}")
+    }
+
     @Test fun usageAndCatalog() {
         val code = json.decodeFromString<OpenCodeUsageSnapshot>("""{"rolling":12,"weekly":34,"monthly":18,
             "resetsAt":{"weekly":"2026-01-01T00:00:00Z"}}""")

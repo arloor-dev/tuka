@@ -78,18 +78,6 @@ impl Identity {
     }
 }
 
-fn ensure(t: &mut Value) -> Result<()> {
-    let identity = match Identity::read(t) {
-        Ok(i) => i,
-        Err(_) => {
-            let i = Identity::from_key(EcdsaKeyPair::generate(&P256).map_err(|_| Error::Storage)?)?;
-            t["identity"] = json!(STANDARD.encode(i.sec1()?.as_ref()));
-            i
-        }
-    };
-    t["instanceId"] = json!(identity.pin);
-    Ok(())
-}
 pub(crate) fn provision(config: &mut Value) -> Result<()> {
     let c = &config["remoteAccess"];
     let t = &c["tunnel"];
@@ -97,11 +85,15 @@ pub(crate) fn provision(config: &mut Value) -> Result<()> {
         return Err(Error::Config);
     }
     if t["enabled"] != true
-        && ["identity", "instanceId", "publicBaseUrl"]
+        && t["headlessEnabled"] != true
+        && ["relayUrl", "identity", "instanceId", "publicBaseUrl"]
             .iter()
-            .all(|&k| field(t, k).is_empty())
+            .all(|k| t.get(k).is_none_or(|v| v == ""))
     {
-        ensure(&mut config["remoteAccess"]["tunnel"])?;
+        let id = Identity::from_key(EcdsaKeyPair::generate(&P256).map_err(|_| Error::Storage)?)?;
+        let t = &mut config["remoteAccess"]["tunnel"];
+        t["identity"] = json!(STANDARD.encode(id.sec1()?.as_ref()));
+        t["instanceId"] = json!(id.pin);
     }
     Ok(())
 }
@@ -128,7 +120,7 @@ pub(super) fn normalize(raw: &str) -> Result<String> {
 pub(super) fn valid_token(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
-pub(super) fn public(relay: &str, pin: &str) -> String {
+pub(crate) fn public(relay: &str, pin: &str) -> String {
     format!("{}/i/{pin}", relay.replacen("wss://", "https://", 1))
 }
 
@@ -136,6 +128,12 @@ pub(crate) fn update(t: &mut Value, p: &Value) -> Result<()> {
     if !p.is_object() || (!t.is_null() && !t.is_object()) {
         return Err(Error::Input);
     }
+    if (!p["clearAccessToken"].is_null() && !p["clearAccessToken"].is_boolean())
+        || (p["clearAccessToken"] == true && !field(p, "accessToken").is_empty())
+    {
+        return Err(Error::Input);
+    }
+    let old_token = field(t, "accessToken").to_owned();
     let disabling = t["enabled"] == true && p["enabled"] == false;
     if !p["enabled"].is_null() {
         t["enabled"] = json!(p["enabled"].as_bool().ok_or(Error::Input)?)
@@ -154,13 +152,61 @@ pub(crate) fn update(t: &mut Value, p: &Value) -> Result<()> {
     if !valid_token(t["accessToken"].as_str().unwrap_or("")) {
         return Err(Error::Input);
     }
-    let relay = normalize(if p["relayUrl"].is_null() {
+    let raw = if p["relayUrl"].is_null() {
         field(t, "relayUrl")
     } else {
         field(p, "relayUrl")
-    })?;
-    ensure(t)?;
+    };
+    if raw.is_empty() && t["enabled"] != true && field(t, "relayUrl").is_empty() {
+        return Ok(());
+    }
+    let relay = normalize(raw)?;
+    if !old_token.is_empty()
+        && field(t, "accessToken") == old_token
+        && public(&relay, "") != public(&normalize(field(t, "relayUrl")).unwrap_or_default(), "")
+    {
+        return Err(Error::Input);
+    }
+    let identity = Identity::read(t)?;
+    if field(t, "instanceId") != identity.pin {
+        return Err(Error::Config);
+    }
     t["publicBaseUrl"] = json!(public(&relay, field(t, "instanceId")));
     t["relayUrl"] = json!(relay);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn relay_token_is_bound_to_its_authority_and_identity_is_not_repaired() {
+        let mut c = json!({});
+        provision(&mut c).unwrap();
+        let t = &mut c["remoteAccess"]["tunnel"];
+        update(t, &json!({"enabled":false,"relayUrl":""})).unwrap();
+        update(
+            t,
+            &json!({"enabled":true,"relayUrl":"https://localhost:8080","accessToken":"synthetic"}),
+        )
+        .unwrap();
+        update(t, &json!({"relayUrl":"wss://localhost:8080"})).unwrap();
+        for other in ["https://localhost:8081", "https://127.0.0.1:8080"] {
+            assert!(update(&mut t.clone(), &json!({"relayUrl":other})).is_err());
+        }
+        update(
+            t,
+            &json!({"relayUrl":"https://localhost:8081","accessToken":"replacement"}),
+        )
+        .unwrap();
+        update(
+            t,
+            &json!({"relayUrl":"https://localhost:8082","clearAccessToken":true}),
+        )
+        .unwrap();
+        assert!(field(t, "accessToken").is_empty());
+        t["identity"] = json!("broken");
+        assert!(update(t, &json!({"enabled":true})).is_err());
+        assert!(t["identity"] == "broken");
+    }
 }

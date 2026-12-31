@@ -242,6 +242,7 @@ mod tests {
                 .unwrap();
         cfg.file = json!({"thirdPartyResponses":[{"id":"responses-fixture","name":"test",
             "baseUrl":base,"model":"fixture","apiKey":"synthetic-only"}]});
+        std::fs::write(root.join("config.json"), cfg.file.to_string()).unwrap();
         let host = Host::desktop(Arc::new(store), cfg, &"x".repeat(40)).unwrap();
         let mut events = host.runs.updates.subscribe();
         for title_first in [true, false] {

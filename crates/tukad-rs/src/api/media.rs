@@ -210,7 +210,11 @@ impl Host {
     }
 }
 
-pub(super) async fn upload(State(h): App, req: Request) -> Reply<Response> {
+pub(super) async fn upload(
+    State(h): App,
+    Extension(c): Extension<Caller>,
+    req: Request,
+) -> Reply<Response> {
     let product = h.profiles().settings.is_some();
     let slot = h
         .uploads
@@ -262,7 +266,21 @@ pub(super) async fn upload(State(h): App, req: Request) -> Reply<Response> {
         let upload = match path {
             // Product listeners share the original authenticated path-import
             // contract. The explicit standalone profile still uses its roots.
-            Some(path) if product => Upload::host_file(&path, &name)?,
+            Some(path) if product && c.local => Upload::host_file(&path, &name)?,
+            Some(path) if product => {
+                let path = std::path::Path::new(path.trim())
+                    .canonicalize()
+                    .map_err(|_| Error::Input)?;
+                if h.live_local()
+                    .sources
+                    .denied
+                    .iter()
+                    .any(|p| path.starts_with(p))
+                {
+                    return Err(Error::Denied);
+                }
+                Upload::host_file(path.to_str().ok_or(Error::Input)?, &name)?
+            }
             Some(path) => Upload::import(
                 &h.live_local().sources.roots,
                 &h.live_local().sources.denied,
@@ -495,13 +513,16 @@ pub(super) fn valid_ticket(key: &[u8; 32], salt: &[u8; 32], ticket: &str) -> boo
         )
 }
 pub(super) async fn ticket(State(h): App, Extension(c): Extension<Caller>) -> Reply {
-    let key = if c.local {
+    if c.paired {
+        return Err(Error::Denied.into());
+    }
+    let key = if !c.lan {
         h.secret
     } else {
         let (key, current) = h.remote.credential().ok_or(Error::Denied)?;
         if c.lease
             .as_ref()
-            .is_none_or(|l| l.cancel.is_cancelled() || (!c.paired && l.id != current.id))
+            .is_none_or(|l| l.cancel.is_cancelled() || l.id != current.id)
         {
             return Err(Error::Denied.into());
         }

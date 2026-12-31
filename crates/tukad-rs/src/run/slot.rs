@@ -131,7 +131,7 @@ impl RunCoordinator {
                 return Ok(true);
             }
         }
-        Ok(false)
+        self.queue.busy_for_restart()
     }
 
     pub(crate) async fn shutdown_tasks(&self) -> Result<()> {

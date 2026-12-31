@@ -1,50 +1,12 @@
-//! Private, atomic discovery for the browser and computer-use CLIs.
+//! Local CLI clients for Relay/LAN management and desktop automation.
 use super::*;
-use std::{fs, io::Write, path::Path};
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct Discovery {
-    pub url: String,
-    pub token: String,
-    pub pid: u32,
-}
-pub(super) struct Endpoint {
-    path: PathBuf,
-    contents: Zeroizing<Vec<u8>>,
-}
-impl Endpoint {
-    pub fn publish(dir: &Path, addr: SocketAddr, token: &str) -> Result<Self> {
-        let path = dir.join("computer-endpoint.json");
-        let mut file = tempfile::Builder::new()
-            .prefix(".computer-endpoint-")
-            .tempfile_in(dir)
-            .map_err(|_| Error::Storage)?;
-        let data = Discovery {
-            url: format!("http://{addr}"),
-            token: token.into(),
-            pid: std::process::id(),
-        };
-        let contents = Zeroizing::new(serde_json::to_vec(&data).map_err(|_| Error::Storage)?);
-        file.write_all(&contents)
-            .and_then(|_| file.as_file().sync_all())
-            .map_err(|_| Error::Storage)?;
-        file.persist(&path).map_err(|_| Error::Storage)?;
-        Ok(Self { path, contents })
-    }
-}
-impl Drop for Endpoint {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|info| info.is_file() && info.len() == self.contents.len() as u64)
-            && fs::read(&self.path).is_ok_and(|bytes| Zeroizing::new(bytes) == self.contents)
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
 use serde_json::Value;
 use std::time::Duration;
+use std::{fs, io::Write, path::Path};
+use tukad_rs::discovery::Discovery;
 #[derive(Clone)]
 struct Client {
+    control: bool,
     data: PathBuf,
     url: Option<String>,
 }
@@ -55,26 +17,59 @@ impl Client {
                 url: url.clone(),
                 token: std::env::var("TUKA_DAEMON_TOKEN").map_err(|_| Error::Auth)?,
                 pid: 0,
+                mode: String::new(),
+                instance_id: String::new(),
+                boot_id: String::new(),
             }
         } else {
-            let path = self.data.join("computer-endpoint.json");
+            let path = self.data.join(if self.control {
+                "relay-endpoint.json"
+            } else {
+                "computer-endpoint.json"
+            });
+            #[cfg(unix)]
+            if self.control {
+                tukad_rs::discovery::check_control_dir(&self.data)?;
+            }
             let info = fs::symlink_metadata(&path).map_err(|_| Error::Config)?;
-            if !info.is_file() {
+            if !info.is_file() || info.len() > 16384 {
+                return Err(Error::Denied);
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            if self.control {
+                tukad_rs::discovery::control_acl(&path, false)?;
+            }
+            let file = opts.open(path).map_err(|_| Error::Config)?;
+            let meta = file.metadata().map_err(|_| Error::Config)?;
+            if !meta.is_file() {
                 return Err(Error::Denied);
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                if info.permissions().mode() & 0o077 != 0 {
+                use std::os::unix::fs::MetadataExt;
+                if meta.mode() & 0o077 != 0 || meta.uid() != nix::unistd::geteuid().as_raw() {
                     return Err(Error::Denied);
                 }
             }
-            serde_json::from_slice(&Zeroizing::new(fs::read(path).map_err(|_| Error::Config)?))
-                .map_err(|_| Error::Config)?
+            let mut bytes = Zeroizing::new(Vec::new());
+            file.take(16385)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::Config)?;
+            if bytes.len() > 16384 {
+                return Err(Error::Denied);
+            }
+            serde_json::from_slice(&bytes).map_err(|_| Error::Config)?
         };
         let u = url::Url::parse(&endpoint.url).map_err(|_| Error::Input)?;
         let local = match u.host() {
-            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Domain("localhost")) => !self.control,
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             _ => false,
@@ -96,6 +91,14 @@ impl Client {
         Ok(endpoint)
     }
     async fn request(&self, path: &str, payload: Option<&Value>) -> Result<Value> {
+        self.conditional(path, payload, None).await
+    }
+    async fn conditional(
+        &self,
+        path: &str,
+        payload: Option<&Value>,
+        rev: Option<&str>,
+    ) -> Result<Value> {
         let endpoint = self.discovery()?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -109,8 +112,24 @@ impl Client {
             Some(input) => client.post(address).json(input),
             None => client.get(address).timeout(Duration::from_secs(720)),
         };
+        let mut req = if self.control {
+            req.header("Tuka-Expected-Boot", &endpoint.boot_id)
+                .header("Tuka-Expected-Pid", endpoint.pid)
+                .timeout(Duration::from_secs(10))
+        } else {
+            req.header("X-Tuka-User-ID", "local")
+        };
+        if let Some(rev) = rev {
+            req = req.header("If-Match", rev);
+        }
+        if self.url.is_none() && (self.control || !endpoint.instance_id.is_empty()) {
+            let id = profile_instance(&self.data)?;
+            if id != endpoint.instance_id {
+                return Err(Error::Conflict);
+            }
+            req = req.header("Tuka-Expected-Instance", id);
+        }
         let mut res = req
-            .header("X-Tuka-User-ID", "local")
             .header("Content-Type", "application/json")
             .bearer_auth(&endpoint.token)
             .send()
@@ -125,7 +144,10 @@ impl Client {
             raw.extend_from_slice(&chunk)
         }
         if status != 200 {
-            if !path.starts_with("/api/chat/remote/token/") {
+            if path.starts_with("/api/browser/")
+                || path.starts_with("/api/computer/")
+                || path == "/api/chat/control-runs"
+            {
                 let error = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
                 let detail = error["message"]
                     .as_str()
@@ -145,6 +167,15 @@ impl Client {
         serde_json::from_slice(&raw).map_err(|_| Error::Transport)
     }
     async fn pair(&self, ttl: &str) -> Result<String> {
+        if self.control {
+            let result = self.request("/pair", Some(&json!({"ttl":ttl}))).await?;
+            return validate_pair(&result, &result);
+        }
+        let id = profile_instance(&self.data)?;
+        let caps = self.request("/api/chat/capabilities", None).await?;
+        if caps["instanceId"] != id || caps["mode"] != "desktop" {
+            return Err(Error::Conflict);
+        }
         let settings = self.request("/api/chat/settings", None).await?;
         let tunnel = &settings["settings"]["remoteAccess"]["tunnel"];
         if tunnel["enabled"] != true {
@@ -167,43 +198,68 @@ impl Client {
                 Some(&Value::Null),
             )
             .await?;
-        let link = result["relayConnectUrl"].as_str().ok_or(Error::Conflict)?;
-        let u = url::Url::parse(link).map_err(|_| Error::Conflict)?;
-        if u.scheme() != "tuka"
-            || u.host_str() != Some("connect")
-            || u.port().is_some()
-            || !u.path().is_empty()
-            || !u.username().is_empty()
-            || u.password().is_some()
-            || u.fragment().is_some()
-            || u.query_pairs().any(|(k, _)| k == "token")
-        {
-            return Err(Error::Conflict);
-        }
-        let field = |key: &str| -> Result<String> {
-            let mut found = u.query_pairs().filter(|(k, _)| k == key);
-            let (_, value) = found.next().ok_or(Error::Conflict)?;
-            if found.next().is_some() || value.is_empty() {
-                return Err(Error::Conflict);
-            }
-            Ok(value.into_owned())
-        };
-        let code = field("pair")?;
-        if field("v")? != "2"
-            || code.len() != 64
-            || !code.bytes().all(|b| b.is_ascii_hexdigit())
-            || tunnel["publicBaseUrl"] != field("url")?
-        {
-            return Err(Error::Conflict);
-        }
-        Ok(link.to_owned())
+        validate_pair(&result, tunnel)
     }
+}
+fn profile_instance(dir: &Path) -> Result<String> {
+    let path = dir.join("instance-id");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() < 1024)
+    {
+        return Err(Error::Config);
+    }
+    uuid::Uuid::parse_str(fs::read_to_string(path).map_err(|_| Error::Storage)?.trim())
+        .map(|u| u.to_string())
+        .map_err(|_| Error::Config)
+}
+fn validate_pair(result: &Value, tunnel: &Value) -> Result<String> {
+    let link = result["relayConnectUrl"].as_str().ok_or(Error::Conflict)?;
+    let u = url::Url::parse(link).map_err(|_| Error::Conflict)?;
+    if u.scheme() != "tuka"
+        || u.host_str() != Some("connect")
+        || u.port().is_some()
+        || !u.path().is_empty()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+        || u.query_pairs().any(|(k, _)| k == "token")
+    {
+        return Err(Error::Conflict);
+    }
+    let field = |key: &str| -> Result<String> {
+        let mut found = u.query_pairs().filter(|(k, _)| k == key);
+        let (_, value) = found.next().ok_or(Error::Conflict)?;
+        if found.next().is_some() || value.is_empty() {
+            return Err(Error::Conflict);
+        }
+        Ok(value.into_owned())
+    };
+    let code = field("pair")?;
+    let pin = tunnel["instanceId"].as_str().ok_or(Error::Conflict)?;
+    let base = url::Url::parse(&field("url")?).map_err(|_| Error::Conflict)?;
+    if pin.len() != 64
+        || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+        || base.scheme() != "https"
+        || base.path() != format!("/i/{pin}")
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || field("v")? != "2"
+        || code.len() != 64
+        || !code.bytes().all(|b| b.is_ascii_hexdigit())
+        || tunnel["publicBaseUrl"] != field("url")?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(link.to_owned())
 }
 
 #[derive(Parser)]
 #[command(
     bin_name = "tukad pair",
-    about = "Print a one-time Relay V2 link from a running Desktop daemon."
+    about = "Print a one-time Relay V2 link from the running local daemon."
 )]
 struct Pair {
     #[arg(long)]
@@ -266,8 +322,21 @@ pub(super) async fn run(command: &str) -> Result<()> {
                 eprintln!("配对码有效期需在 1 分钟到 30 天之间，请使用如 30m、24h 的时长");
                 return Err(Error::Input);
             }
+            let data = profile_dir(args.data_dir);
+            let primary = Client {
+                data: data.clone(),
+                url: None,
+                control: false,
+            };
             let client = Client {
-                data: profile_dir(args.data_dir),
+                control: match data.join("relay-endpoint.json").symlink_metadata() {
+                    // A desktop process may have replaced a crashed headless process.
+                    // In that case verify the live desktop identity in pair() before issuing.
+                    Ok(_) => !primary.discovery().is_ok_and(|d| d.mode == "desktop"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    _ => return Err(Error::Config),
+                },
+                data,
                 url: None,
             };
             let link = tokio::time::timeout(Duration::from_secs(10), client.pair(&args.ttl))
@@ -276,6 +345,7 @@ pub(super) async fn run(command: &str) -> Result<()> {
             println!("{link}");
             return Ok(());
         }
+        "relay" | "lan" => return management(command, args).await,
         "browser" => {
             let a = Browser::parse_from(args);
             if a.task.trim().is_empty() || a.require_live && !a.profile.trim().is_empty() {
@@ -284,6 +354,7 @@ pub(super) async fn run(command: &str) -> Result<()> {
             let payload = json!({"task":a.task,"url":a.url,"tab_group":a.tab_group,"browser":a.browser,"require_live":a.require_live,"profile":a.profile,"model":a.model,"close_after":a.close_after});
             (
                 Client {
+                    control: false,
                     data: profile_dir(a.data_dir),
                     url: server,
                 },
@@ -294,6 +365,7 @@ pub(super) async fn run(command: &str) -> Result<()> {
         _ => {
             let a = Computer::parse_from(args);
             let client = Client {
+                control: false,
                 data: profile_dir(a.data_dir),
                 url: a.url.or(server),
             };
@@ -472,5 +544,124 @@ async fn mcp(client: Client) -> Result<()> {
         reply(id, output)?;
     }
     calls.shutdown().await;
+    Ok(())
+}
+#[derive(Parser)]
+#[command(
+    bin_name = "tukad relay",
+    about = "Configure Relay V2 on this profile's local headless service"
+)]
+struct RelayArgs {
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    action: RelayAction,
+}
+#[derive(clap::Subcommand)]
+enum RelayAction {
+    Status,
+    Devices,
+    Revoke {
+        id: String,
+    },
+    Disable,
+    Enable {
+        #[arg(long)]
+        url: String,
+        #[arg(long, conflicts_with = "clear_access_token")]
+        access_token_stdin: bool,
+        #[arg(long)]
+        clear_access_token: bool,
+    },
+}
+#[derive(Parser)]
+#[command(bin_name = "tukad lan")]
+struct LanArgs {
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    action: LanAction,
+}
+#[derive(clap::Subcommand)]
+enum LanAction {
+    Pair,
+    /// Reset LAN credentials and revoke all Relay devices.
+    Rotate {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+async fn management(command: &str, args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let local = |dir| Client {
+        data: profile_dir(dir),
+        url: None,
+        control: true,
+    };
+    if command == "lan" {
+        let a = LanArgs::parse_from(args);
+        let client = local(a.data_dir);
+        match a.action {
+            LanAction::Pair => {
+                let v = client.request("/lan/pair", Some(&Value::Null)).await?;
+                println!("{}", v["link"].as_str().ok_or(Error::Transport)?);
+            }
+            LanAction::Rotate { yes: true } => {
+                eprintln!("轮换 LAN Token 将撤销所有 Relay 设备授权");
+                client.request("/lan/rotate", Some(&Value::Null)).await?;
+                println!("LAN Token 已轮换");
+            }
+            _ => return Err(Error::Input),
+        }
+    } else {
+        let a = RelayArgs::parse_from(args);
+        let client = local(a.data_dir);
+        let result = match a.action {
+            RelayAction::Status => client.request("/status", None).await?,
+            RelayAction::Devices => client.request("/devices", None).await?,
+            RelayAction::Revoke { id } => {
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::Input);
+                }
+                client
+                    .request(&format!("/devices/{id}"), Some(&Value::Null))
+                    .await?
+            }
+            action => {
+                let mut p = json!({"enabled":false});
+                if let RelayAction::Enable {
+                    url,
+                    access_token_stdin,
+                    clear_access_token,
+                } = action
+                {
+                    p = json!({"enabled":true,"relayUrl":url});
+                    if clear_access_token {
+                        p["clearAccessToken"] = json!(true);
+                    }
+                    if access_token_stdin {
+                        use std::io::IsTerminal;
+                        if std::io::stdin().is_terminal() {
+                            eprintln!("请通过受保护的文件或管道传入令牌");
+                            return Err(Error::Input);
+                        }
+                        let token = input_line(false)?;
+                        if token.is_empty() || token.chars().any(char::is_whitespace) {
+                            return Err(Error::Input);
+                        }
+                        p["accessToken"] = json!(token.as_str());
+                    }
+                }
+                let status = client.request("/status", None).await?;
+                client
+                    .conditional(
+                        "/relay",
+                        Some(&p),
+                        Some(status["revision"].as_str().ok_or(Error::Conflict)?),
+                    )
+                    .await?
+            }
+        };
+        println!("{result}");
+    }
     Ok(())
 }

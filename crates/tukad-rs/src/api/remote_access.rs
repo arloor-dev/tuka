@@ -67,27 +67,23 @@ async fn rotate(State(h): App, Extension(c): Extension<Caller>) -> Reply {
 }
 async fn payload(h: &Arc<Host>, rotate: bool, direct: bool, ttl: Duration) -> Reply {
     let _guard = h.settings_gate.lock().await;
-    let config = h.remote_token(rotate)?;
-    h.start_remote().await?;
-    if rotate {
-        h.remote
-            .clear(&h.profiles().settings.as_ref().ok_or(Error::Denied)?.dir)?;
-    }
+    let config = token_config(h, rotate).await?;
     let token = field(&config, "token");
     if direct {
         return Ok(Json(json!({"token":token})));
     }
-    let lan_base = lan(&config, &h.remote.status());
-    let lan_url = qr(&lan_base, token, false);
-    let mut result = json!({"token":token,"addr":addr(&config),"publicBaseUrl":field(&config,"publicBaseUrl"),
+    let status = h.remote.status();
+    let (lan_base, lan_url) = if status["state"] == "listening" {
+        let base = lan(&config, &status);
+        let link = qr(&base, token, false);
+        (base, link)
+    } else {
+        Default::default()
+    };
+    let mut result = json!({"token":token,"addr":addr(&config),"publicBaseUrl":crate::remote::public_base(&config),
         "baseUrl":lan_base,"connectUrl":lan_url,"lanBaseUrl":lan_base,"lanConnectUrl":lan_url,
         "relayBaseUrl":"","relayConnectUrl":""});
-    if config["tunnel"]["enabled"] == true
-        && let Ok(cfg) = tunnel::Config::read(&config)
-    {
-        let pair = h.remote.pair(&cfg.pin, ttl)?;
-        let base = field(&config["tunnel"], "publicBaseUrl");
-        let url = qr(base, &pair, true);
+    if let Ok((base, url)) = issue_pair(h, &config, ttl) {
         result["relayBaseUrl"] = json!(base);
         result["relayConnectUrl"] = json!(url);
         result["baseUrl"] = json!(base);
@@ -95,6 +91,34 @@ async fn payload(h: &Arc<Host>, rotate: bool, direct: bool, ttl: Duration) -> Re
     }
     Ok(Json(result))
 }
+// Caller holds settings_gate across publication, lease cancellation and grant cleanup.
+async fn token_config(h: &Arc<Host>, rotate: bool) -> Result<Value> {
+    let config = h.remote_token(rotate)?;
+    h.start_remote().await?;
+    if rotate {
+        h.remote
+            .clear(&h.profiles().settings.as_ref().ok_or(Error::Denied)?.dir)?;
+    }
+    Ok(config)
+}
+// Caller holds settings_gate; the tunnel status belongs to this exact configuration.
+fn issue_pair(h: &Host, config: &Value, ttl: Duration) -> Reply<(String, String)> {
+    let t = &config["tunnel"];
+    let cfg = tunnel::Config::read(config).map_err(|_| Error::Conflict)?;
+    let view = h.remote.status.read().unwrap();
+    let live = &view["tunnel"];
+    if t["enabled"] != true
+        || live["state"] != "connected"
+        || live["relayUrl"] != t["relayUrl"]
+        || live["instanceId"] != t["instanceId"]
+    {
+        return Err(Error::Conflict.into());
+    }
+    let pair = h.remote.pair(&cfg.pin, ttl)?;
+    let base = field(t, "publicBaseUrl");
+    Ok((base.into(), qr(base, &pair, true)))
+}
+mod local;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Restart {

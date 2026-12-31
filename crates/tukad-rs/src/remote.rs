@@ -90,6 +90,29 @@ pub(crate) fn addr(c: &Value) -> &str {
 pub(crate) fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default().trim()
 }
+pub(crate) fn safe_addr(raw: &str) -> bool {
+    let Some((host, port)) = raw.rsplit_once(':') else {
+        return false;
+    };
+    port.parse::<u16>().is_ok()
+        && (host.is_empty()
+            || (!host.contains(['@', '/', '?', '#', '\\']) && url::Host::parse(host).is_ok()))
+}
+pub(crate) fn public_base(c: &Value) -> &str {
+    let raw = field(c, "publicBaseUrl");
+    if url::Url::parse(raw).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+    }) {
+        raw
+    } else {
+        ""
+    }
+}
 fn origins(c: &Value) -> Vec<String> {
     c["allowedOrigins"]
         .as_array()
@@ -105,11 +128,18 @@ pub(crate) fn view(c: &Value) -> Value {
     let key = field(c, "token");
     let t = &c["tunnel"];
     let access = field(t, "accessToken");
-    json!({"enabled":c["enabled"]==true,"addr":addr(c),"hasToken":!key.is_empty(),"tokenMasked":masked(key),
-        "publicBaseUrl":field(c,"publicBaseUrl"),"allowedOrigins":origins(c),
+    let pin = tunnel::display_pin(t);
+    let relay = tunnel::relay_url(t);
+    let relay_base = if !relay.is_empty() && !pin.is_empty() {
+        tunnel::public(&relay, pin)
+    } else {
+        String::new()
+    };
+    json!({"enabled":c["enabled"]==true,"addr":if safe_addr(addr(c)){addr(c)}else{""},"hasToken":!key.is_empty(),"tokenMasked":masked(key),
+        "publicBaseUrl":public_base(c),"allowedOrigins":origins(c),
         "allowRemoteTerminal":c["allowRemoteTerminal"]!=false,
-        "tunnel":{"enabled":t["enabled"]==true,"relayUrl":field(t,"relayUrl"),"instanceId":field(t,"instanceId"),
-            "publicBaseUrl":field(t,"publicBaseUrl"),"hasAccessToken":!access.is_empty(),"accessTokenMasked":masked(access)}})
+        "tunnel":{"enabled":t["enabled"]==true,"relayUrl":relay,"instanceId":pin,
+            "publicBaseUrl":relay_base,"hasAccessToken":!access.is_empty(),"accessTokenMasked":masked(access)}})
 }
 impl Remote {
     pub fn new(primary: Option<(&str, &str)>) -> Self {
@@ -206,22 +236,17 @@ impl Host {
     pub async fn start_remote(self: &Arc<Self>) -> Result<()> {
         let profiles = self.profiles();
         let s = profiles.settings.as_ref().ok_or(Error::Config)?;
-        if s.headless {
-            self.remote
-                .update_auth(&json!({"allowedOrigins":s.file["remoteAccess"]["allowedOrigins"]}));
-        } else {
-            self.apply_remote(s).await;
-        }
+        self.apply_remote(s).await;
         Ok(())
     }
     pub(crate) async fn apply_remote(self: &Arc<Self>, settings: &Settings) {
         let mut active = self.remote.bound.lock().await;
-        let c = &settings.file["remoteAccess"];
+        let c = &settings.remote_config();
         self.remote.update_auth(c);
         let addr = addr(c);
         let t = &c["tunnel"];
-        let mut status = json!({"enabled":c["enabled"]==true,"state":"disabled","addr":addr,"publicBaseUrl":field(c,"publicBaseUrl"),
-          "tunnel":{"state":"disabled","relayUrl":field(t,"relayUrl"),"instanceId":field(t,"instanceId")}});
+        let mut status = json!({"enabled":c["enabled"]==true,"state":"disabled","addr":if safe_addr(addr){addr}else{""},"publicBaseUrl":public_base(c),
+          "tunnel":{"state":"disabled","relayUrl":tunnel::relay_url(t),"instanceId":tunnel::display_pin(t)}});
         let enabled = c["enabled"] == true;
         let authorized = self.remote.credential().is_some();
         if active
@@ -247,7 +272,12 @@ impl Host {
                 match TcpListener::bind(&bind).await {
                     Err(err) => {
                         status["state"] = json!("error");
-                        status["lastError"] = json!(err.to_string());
+                        status["lastError"] =
+                            json!(if err.kind() == std::io::ErrorKind::AddrInUse {
+                                "LAN 地址已占用，请另选端口"
+                            } else {
+                                "LAN 监听失败，请检查地址"
+                            });
                     }
                     Ok(socket) => {
                         let stop = self.runs.shared.shutdown.child_token();
@@ -294,7 +324,7 @@ pub(crate) fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 pub(crate) fn lan(c: &Value, status: &Value) -> String {
-    let base = field(c, "publicBaseUrl").trim_end_matches('/');
+    let base = public_base(c).trim_end_matches('/');
     if !base.is_empty() {
         return base.into();
     }

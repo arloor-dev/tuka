@@ -95,6 +95,7 @@ impl Sources {
             .ancestors()
             .filter_map(|p| {
                 p.file_name()
+                    .and_then(|s| s.to_str())
                     .map(|name| json!({"name":name,"path":p,"selectable":true}))
             })
             .collect::<Vec<_>>();

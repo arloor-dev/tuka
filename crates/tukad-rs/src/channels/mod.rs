@@ -39,7 +39,7 @@ impl Channels {
 impl Host {
     pub fn start_channels(self: &Arc<Self>) -> Result<()> {
         self.reload_feishu()?;
-        if self.local.managed {
+        if self.local.managed || self.headless() {
             self.reload_weixin()?;
         }
         Ok(())

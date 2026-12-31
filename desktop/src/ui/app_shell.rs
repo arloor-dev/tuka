@@ -19319,10 +19319,6 @@ impl TukaApp {
         }
 
         let is_remote = self.api.remote.is_some();
-        let can_share_lan = self.api.remote.as_ref().is_none_or(|r| {
-            r.relay.is_none()
-                && matches!(r.profile.transport, crate::targets::Transport::Direct(_))
-        });
         let caps = self.api.caps();
         let can_edit_settings = !is_remote || caps.can("editSettings");
         let can_manage_remote_access = !is_remote || caps.can("manageRemoteAccess");
@@ -19357,7 +19353,7 @@ impl TukaApp {
                         .text_xs()
                         .line_height(gpui::relative(1.5))
                         .text_color(cx.theme().muted_foreground)
-                        .child("当前连接的远端实例未开放远程监听与配对管理权限（例如无头云端或受限代理）。如需调整，请在目标机器本机配置。"),
+                        .child("当前连接没有远程访问管理权限。请检查目标引擎版本和连接凭据，或在目标机器上配置。"),
                 )
                 .into_any_element(),
             SettingsTab::Models | SettingsTab::Channels | SettingsTab::Workspace
@@ -19548,7 +19544,8 @@ impl TukaApp {
                 &self.settings_inputs,
                 RemotePanelState {
                     is_remote,
-                    can_share_lan,
+                    headless: is_remote && caps.mode == "headless",
+                    can_share_lan: self.api.can_share_lan(),
                     can_rotate_token: self.api.can_rotate_remote_token(),
                     enabled_draft: self.remote_enabled_draft,
                     terminal_enabled_draft: self.remote_terminal_draft,
@@ -19558,10 +19555,14 @@ impl TukaApp {
                     lan_pairing_open: self.remote_lan_pairing_open,
                     token_open: self.remote_token_open,
                     clear_access_token: self.remote_clear_access_token,
-                    cli_pair_command: crate::ui::settings_view::installed_tukad_pair_command(
-                        &caps.platform,
-                        is_remote,
-                    ),
+                    cli_pair_command: if is_remote && caps.mode == "headless" {
+                        "tukad pair --ttl 4h".into()
+                    } else {
+                        crate::ui::settings_view::installed_tukad_pair_command(
+                            &caps.platform,
+                            is_remote,
+                        )
+                    },
                     relay_qr_image: self.remote_relay_qr_image.clone(),
                     lan_qr_image: self.remote_lan_qr_image.clone(),
                     saving: self.settings_saving,

@@ -575,6 +575,7 @@ fn cancelling_a_parked_question_settles_both_receipts_despite_concurrent_queue_c
             Store::open(root.path().join("state"), None).unwrap()
         });
         let (queue, submission, _, answer) = parallel_question(&store, false, Outcome::Continue);
+        assert!(queue.busy_for_restart().unwrap());
         let sid = &submission.session_id;
         let mut session = Session::open(queue.scope(sid), store.clone()).unwrap();
         session.record_question("q".into()).unwrap();
@@ -588,6 +589,7 @@ fn cancelling_a_parked_question_settles_both_receipts_despite_concurrent_queue_c
         queue.finish(&session, &cursor.run, &Stop::Waiting).unwrap();
         let original = || queue.lookup(&submission.operation_id).unwrap().unwrap();
         assert_eq!(original().state, "waiting_for_user");
+        assert!(queue.busy_for_restart().unwrap());
         let mut cancel = Command::fresh("cancel_question");
         cancel.target_question_id = "q".into();
         let (receipt, fresh) = queue.reserve(sid, cancel.clone()).unwrap();
@@ -614,6 +616,7 @@ fn cancelling_a_parked_question_settles_both_receipts_despite_concurrent_queue_c
         assert_eq!(original().state, "cancelled");
         let lane = queue.lane(sid).unwrap();
         assert_eq!(lane.pause, "stopped");
+        assert!(!queue.busy_for_restart().unwrap());
         let mut resume = Command::fresh("resume");
         resume.expected_revision = lane.revision;
         queue.act(sid, resume).unwrap();

@@ -6,6 +6,7 @@ pub use api::pairing_ttl;
 mod channels;
 mod connections;
 pub use connections::hosted;
+pub mod discovery;
 mod http;
 mod idle;
 mod remote;
@@ -279,9 +280,15 @@ impl Host {
         self.local.headless
     }
     fn restart_enabled(&self) -> bool {
-        self.local.managed
-            && self.profiles().settings.as_ref().is_some_and(|s| s.sidecar)
-            && std::env::var("TUKA_MANAGED_RESTART_V1").as_deref() == Ok("1")
+        self.profiles().settings.as_ref().is_some_and(|s| {
+            if s.headless {
+                s.external_managed_restart
+            } else {
+                self.local.managed
+                    && s.sidecar
+                    && std::env::var("TUKA_MANAGED_RESTART_V1").as_deref() == Ok("1")
+            }
+        })
     }
     pub fn stop(&self) {
         self.remote.revoke();

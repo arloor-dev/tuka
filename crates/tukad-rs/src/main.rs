@@ -170,13 +170,16 @@ fn directory(path: PathBuf) -> Result<PathBuf> {
         .ok_or(Error::Config)
 }
 fn line() -> Result<Zeroizing<String>> {
+    input_line(true)
+}
+fn input_line(require_newline: bool) -> Result<Zeroizing<String>> {
     let mut buf = Zeroizing::new(String::new());
     std::io::stdin()
         .lock()
         .take(8193)
         .read_line(&mut buf)
         .map_err(|_| Error::Input)?;
-    if buf.len() > 8192 || !buf.ends_with('\n') {
+    if buf.len() > 8192 || (require_newline && !buf.ends_with('\n')) {
         return Err(Error::Input);
     }
     while buf.ends_with(['\n', '\r']) {
@@ -516,8 +519,14 @@ fn product_args() -> Vec<std::ffi::OsString> {
             .split_once('=')
             .map_or((name, None), |(k, v)| (k, Some(v)));
         match flag {
-            "headless" | "watch-stdin" | "token-stdin" | "db-key-stdin" | "json"
-            | "require-live" | "close-after" => {
+            "external-managed-restart"
+            | "headless"
+            | "watch-stdin"
+            | "token-stdin"
+            | "db-key-stdin"
+            | "json"
+            | "require-live"
+            | "close-after" => {
                 let value = match value {
                     None | Some("1" | "t" | "T" | "TRUE" | "True" | "true") => "true",
                     Some("0" | "f" | "F" | "FALSE" | "False" | "false") => "false",
@@ -562,7 +571,10 @@ async fn main() -> ExitCode {
         v == "--profile" || v.to_string_lossy().starts_with("--profile=") || v == "--state-dir"
     });
     let command = std::env::args().nth(1).unwrap_or_default();
-    let result = if matches!(command.as_str(), "browser" | "computer-use" | "pair") {
+    let result = if matches!(
+        command.as_str(),
+        "browser" | "computer-use" | "pair" | "relay" | "lan"
+    ) {
         tokio::select! {v=endpoint::run(&command)=>v,_=signal()=>Err(Error::Cancelled)}
     } else if command == "db" {
         database::run()
@@ -592,13 +604,16 @@ async fn main() -> ExitCode {
     long_version = concat!(env!("APP_VERSION"), "\ncommit ", env!("APP_GIT_SHA"),
         "\nbuilt ", env!("APP_BUILD_TIME"), "\ntarget ", env!("APP_BUILD_TARGET"),
         "\nfeatures ", env!("APP_BUILD_FEATURES")),
-    about = "Tuka Agent service. Other commands: db, pair, browser, computer-use."
+    about = "Tuka Agent service. Other commands: db, relay, lan, pair, browser, computer-use."
 )]
 struct Desktop {
     #[arg(long)]
     addr: Option<String>,
     #[arg(long,action=clap::ArgAction::Set,default_value_t=false,require_equals=true,num_args=0..=1,default_missing_value="true")]
     headless: bool,
+    /// An external supervisor will relaunch this headless service after a clean exit.
+    #[arg(long,action=clap::ArgAction::Set,default_value_t=false,require_equals=true,num_args=0..=1,default_missing_value="true")]
+    external_managed_restart: bool,
     #[arg(long)]
     db_key_file: Option<PathBuf>,
     #[arg(long)]
@@ -625,10 +640,24 @@ async fn managed(args: Desktop) -> Result<()> {
     let headless = args.headless
         || env("TUKA_HEADLESS")
             .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "t"));
+    if args.external_managed_restart && !headless {
+        return Err(Error::Input);
+    }
     let sidecar = !headless && args.watch_stdin && args.token_stdin;
     let data = profile_dir(args.data_dir);
-    std::fs::create_dir_all(&data).map_err(|_| Error::Storage)?;
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    if headless {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.create(&data).map_err(|_| Error::Storage)?;
     let data = directory(data)?;
+    #[cfg(unix)]
+    if headless {
+        tukad_rs::discovery::check_control_dir(&data)?;
+    }
     diagnostics::start(Some(&data));
     log::info!(
         "starting tukad version={} pid={} headless={headless} sidecar={sidecar}",
@@ -679,6 +708,7 @@ async fn managed(args: Desktop) -> Result<()> {
         });
     let mut settings =
         tukad_rs::settings::Settings::service(&data, workspace, builtin, headless, sidecar)?;
+    settings.external_managed_restart = args.external_managed_restart;
     if let Some(path) = key_file {
         settings.exclude_key_file(path.canonicalize().map_err(|_| Error::Config)?);
     }
@@ -712,10 +742,7 @@ async fn managed(args: Desktop) -> Result<()> {
     }
     let host = Host::desktop(store, settings, &token)?;
     host.start_telemetry();
-    if !headless {
-        host.start_account_refresh()?;
-    }
-    host.start_remote().await?;
+    host.start_account_refresh()?;
     let (minutes, minimum) = idle.unwrap_or((20, 85000));
     host.start_idle_compaction(minutes, minimum)?;
     let addr = args
@@ -727,10 +754,18 @@ async fn managed(args: Desktop) -> Result<()> {
     let socket = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|_| Error::Transport)?;
-    let _endpoint = endpoint::Endpoint::publish(
+    host.start_remote().await?;
+    let _control = if headless {
+        Some(host.start_relay_control(&data).await?)
+    } else {
+        None
+    };
+    let _endpoint = tukad_rs::discovery::Endpoint::publish(
         &data,
         socket.local_addr().map_err(|_| Error::Transport)?,
         &token,
+        &host,
+        false,
     )?;
     drop(token);
     serve(

@@ -74,7 +74,7 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 
 ### 3.2.1 公网加密中继 V2（`tuka-relay` / `relay/`）
 
-新版桌面端通过 WSS 主动注册在线路由，手机和其他桌面端直接连接 Relay。内层 TLS 1.3 在目标 `tukad` 终止。局域网监听保持独立，公网中继默认关闭。
+桌面托管或无头 `tukad` 通过 WSS 主动注册在线路由，手机和其他桌面端直接连接 Relay。内层 TLS 1.3 在目标 `tukad` 终止。局域网监听保持独立，公网中继默认关闭。
 
 - **首次安装**。将 [Compose 模板](../deploy/stack/compose.yaml) 中的 `tuka-relay` 合并到宿主机的 `/opt/tuka-stack/compose.yaml`，填写证书域名和目录。准备 `/etc/tuka-stack/tuka-tunnel.env`，权限设为 `0600`。模板使用独立的 `env_file`，请勿提交该文件。
 - **鉴权模式**。默认 `TUKA_RELAY_ALLOW_ANONYMOUS=false`。至少配置一项，可同时配置。缺失时服务拒绝启动。
@@ -85,6 +85,33 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 - **构建与部署**：在开发机设置 `REMOTE` 为 SSH 目标，例如 `REMOTE=deploy@host.example.com ./relay/deploy.sh`。[脚本](../relay/deploy.sh) 在本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`），`relay/Dockerfile` 仅 `COPY --chmod=0755 build/tuka-relay`，推送 `quay.io/arloor/app:tuka-relay` 后由宿主机拉取并更新 Compose 的 `tuka-relay` 服务。禁止把源码拷到生产机或在其上编译。
 - **变更与验收**。修改环境文件后执行 `docker compose up -d --force-recreate tuka-relay`。验证本机探活、桌面端「已连接」状态、一次性配对和配对后的 SSE。中继离线设备返回 503，普通 HTTP 业务路径返回 404。若变更失败，恢复上次可用的镜像和配置。
 - **配对**。在桌面端「设置 → 远程访问 → 公网中继」填写已部署中继的 HTTPS 地址。桌面端配对码有效期 5 分钟，`tukad pair` 默认 4 小时。每次生成覆盖尚未使用的旧码，重启 `tukad` 后失效。
+
+<a id="headless-relay"></a>
+#### 无头目标首次接入与恢复
+
+在目标机器上用专用服务账号和私有持久卷运行，不需要桌面应用。Unix 上数据目录须归该账号所有，且组和其他用户不可写，建议权限 `0700`。仅用中继时，主监听保持回环即可。新档案首次启动会生成中继身份，不会自动注册。旧档案中的桌面 LAN / Relay 开关不会自动启用无头入口，需分别显式开启一次。
+
+```sh
+# 服务进程；目录应仅服务账号可读写
+TUKA_DATA_DIR=/srv/tuka/data tukad --headless --addr 127.0.0.1:18789
+```
+
+在另一终端以**同一服务账号**登录目标，容器部署则进入同一容器。CLI 通过数据目录发现正在运行的本机服务，不直接改配置。每条命令也可指定 `--data-dir /srv/tuka/data`。
+
+```sh
+export TUKA_DATA_DIR=/srv/tuka/data
+tukad relay status  # 将 remote.tunnel.instanceId 公钥指纹交给中继管理员加入白名单
+tukad relay enable --url https://relay.example.com
+tukad relay status  # 等 remote.tunnel.state 变为 connected
+tukad pair --ttl 30m
+```
+
+- **中继注册**：也可不用白名单，在 `relay enable` 后加 `--access-token-stdin` 从受保护的标准输入读取一行接入令牌。不要将令牌写进参数或日志。同一地址省略令牌会保留旧值；切换主机或端口须换新令牌，或用互斥的 `--clear-access-token` 清除旧值。启用只表示已保存并开始连接，`error` 时检查证书、网络、指纹白名单和接入令牌。
+- **设备配对**：将 `pair` 输出的一次性链接私下交给可信 Desktop 或 Android 导入。默认 4 小时，可选 1 分钟至 30 天；新码覆盖旧码，未用的码重启失效。配对即授予实例管理权限，可修改模型、OAuth、微信/飞书和远程访问等设置。OAuth 在发起登录的桌面浏览器完成。能执行终端或命令的用户具有宿主账号能力，本机 CLI 不是同一账号内的安全沙箱。
+- **凭据分离**：主监听由 `--addr` 决定，需固定直连时通过 `TUKA_DAEMON_TOKEN` 或 `--token-stdin` 注入稳定的高强度凭据（至少 32 字节）。不要拿它生成 LAN 配对链接。在桌面远程设置启用独立 LAN 时另选端口，监听成功后在目标执行 `tukad lan pair`。V1 链接含共享 Token，V2 则是一机一凭据；两者都不同于中继注册令牌。
+- **断连与撤销**：切换或关闭正在使用的入口可能先断开。保留 SSH 或本机访问，用 `tukad relay status` 核对后再修正地址。`tukad relay disable` 停止注册但保留身份及已授权设备。`tukad relay devices` 列出设备，`tukad relay revoke <ID>` 撤销单台；`tukad lan rotate --yes` 重置共享 Token 并撤销**全部**中继设备，不影响主凭据。主凭据泄露需另行在宿主更换并重启。
+- **保存和恢复**：保护整个数据目录，包括 `config.json`、`instance-id`、`relay-devices.json` 和数据库。不要向其他机器复制在线身份或公开发现文件。身份损坏时从同一实例的可信备份恢复，不要将旧授权移植到新实例。
+- **外部托管重启**：默认禁用。仅当守护程序会在进程**正常退出**后自动拉起时，才给服务启动命令追加 `--external-managed-restart`。只在失败时重启的策略不够。引擎不检测托管配置，也不自行拉起；声明错误会导致停机。保持数据卷、监听和主凭据稳定，核对重启后实例 ID 不变、`bootId` 已更新。运行中或等待答复时先处理任务，不要反复触发重启。
 
 <a id="relay-tls"></a>
 #### relay 证书权限与 HTTPS 上游

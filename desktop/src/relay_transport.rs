@@ -389,15 +389,32 @@ mod tests {
         };
         let api = profile.connect(token).await?;
         let caps = api.caps();
+        let mode = std::env::var("TUKA_TEST_RELAY_MODE").unwrap_or_else(|_| "desktop".into());
         ensure!(
-            caps.mode == "desktop"
+            matches!(mode.as_str(), "desktop" | "headless")
+                && caps.mode == mode
                 && caps.can("editSettings")
                 && caps.can("browseDirectories")
                 && caps.can("manageRemoteAccess")
+                && caps.can("manageOAuth")
+                && caps.can("manageWeixin")
         );
-        ensure!(!api.can_rotate_remote_token());
-        ensure!(!api.get_settings().await?.revision.is_empty());
-        api.get_remote_status().await?;
+        ensure!(!api.can_rotate_remote_token() && !api.can_share_lan());
+        let (settings, status, _, _) = tokio::try_join!(
+            api.get_settings(),
+            api.get_remote_status(),
+            api.get_weixin_status(),
+            api.get_feishu_status()
+        )?;
+        ensure!(!settings.revision.is_empty() && settings.remote_access.tunnel.devices.is_empty());
+        ensure!(status.tunnel.state == "connected");
+        ensure!(status.tunnel.instance_id == settings.remote_access.tunnel.instance_id);
+        if mode == "headless" {
+            api.directories(&settings.workspace_dir, "").await?;
+            if caps.can("useTerminal") {
+                api.list_terminals().await?;
+            }
+        }
         let relay = api.remote.as_ref().unwrap().relay.as_ref().unwrap();
         let r = relay
             .http

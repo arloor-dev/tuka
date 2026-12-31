@@ -67,7 +67,7 @@ impl Settings {
         };
         Ok(())
     }
-    pub(super) fn revision(&self) -> String {
+    pub(crate) fn revision(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(self.revision_seed.as_bytes());
         digest.update(json!([self.file, self.roles, self.preferred, self.choices]).to_string());
