@@ -172,7 +172,7 @@ pub fn pairing(raw: &str) -> Result<(String, String, String)> {
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default()
     };
-    if param("v") == "2" {
+    if param("v") == "3" {
         ensure!(
             one("url") == 1 && one("pair") == 1 && one("token") == 0,
             "配对地址无效"
@@ -191,13 +191,13 @@ pub fn pairing(raw: &str) -> Result<(String, String, String)> {
         return Ok((
             param("name"),
             base,
-            format!("t2.{pin}.{pair}.{}{}", id(), id()),
+            format!("t3.{pin}.{pair}.{}{}", id(), id()),
         ));
     }
     ensure!(
         matches!(param("v").as_str(), "" | "1")
             && one("pair") == 0
-            && !param("token").starts_with("t2."),
+            && !crate::relay_transport::is_credential(param("token").trim()),
         "不支持的配对版本"
     );
     for key in ["url", "token"] {
@@ -319,7 +319,7 @@ impl Profile {
             "实例 Token 无效"
         );
         let (base_url, tunnel) = self.dial().await?;
-        let relay = if token.starts_with("t2.") {
+        let relay = if crate::relay_transport::is_credential(&token) {
             ensure!(
                 matches!(self.transport, Transport::Direct(_)),
                 "加密中继仅支持 HTTPS"
@@ -435,7 +435,7 @@ impl Profile {
                         };
                     }
                 };
-                if token.starts_with("t2.") {
+                if crate::relay_transport::is_credential(&token) {
                     let relay = match crate::relay_transport::Relay::open(&base_url, &token).await {
                         Ok(relay) => relay,
                         Err(err) => {

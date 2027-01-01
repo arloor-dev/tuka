@@ -81,11 +81,11 @@ flowchart LR
 
 - **本机**：[桌面端](../desktop/src/sidecar.rs)托管引擎进程，连接本机管理入口。远端窗口只持有连接，不管理目标进程的生命周期。
 - **直连与 SSH**：客户端访问目标的远程监听。桌面端还可通过 [SSH 本地端口转发](../desktop/src/ssh_tunnel.rs)抵达同一监听，即使它只绑定目标回环地址。SSH 不替代实例认证。
-- **公网中继 V2**：目标 [tukad](../crates/tukad-rs/src/tunnel.rs) 主动连接 [Relay](../relay/README.md)，无需开启远程 TCP 监听。客户端校验配对指纹，内层 TLS 1.3 在目标引擎终止。Relay 能看到连接元数据，但不解密业务请求，也不决定设备的实例权限。
+- **公网中继 V3**：目标 [tukad](../crates/tukad-rs/src/tunnel.rs) 主动连接 [Relay](../relay/README.md)，无需开启远程 TCP 监听。客户端校验配对指纹，内层 TLS 1.3 在目标引擎终止。Relay 能看到连接元数据，但不解密业务请求，也不决定设备的实例权限。
 
 [直连监听](../crates/tukad-rs/src/remote.rs)使用 `remote_router`，[中继隧道](../crates/tukad-rs/src/tunnel/transport.rs)使用 `paired_router`。两者与本机入口共用 [API 路由表](../crates/tukad-rs/src/api.rs)，按来源区分身份和权限。独立运行的 `tukad` 不一定具备桌面版的全部入口；客户端应读取目标的 `GET /api/chat/capabilities`，区分服务能力 `features` 与当前身份的 `permissions`。
 
-产品无头服务保留 `mode=headless`。`--addr` 主监听与独立 LAN 分别校验主凭据和共享 Token；两者的 `Tuka-Instance` 管理请求及 V2 设备 Bearer 可管理实例设置、模型、OAuth、渠道、项目和远程访问，终端另受开关控制。普通 Bearer 不因此升级为管理员。仅 LAN 管理连接可以使用自身 Token 分享 LAN、轮换共享凭据（`shareLan` / `rotateRemoteToken`）；SSH 不分享临时转发地址。实际配对和设备管理由目标本机执行，不向远端开放 MCP 管理或图形操控。
+产品无头服务保留 `mode=headless`。`--addr` 主监听与独立 LAN 分别校验主凭据和共享 Token；两者的 `Tuka-Instance` 管理请求及 V3 设备 Bearer 可管理实例设置、模型、OAuth、渠道、项目和远程访问，终端另受开关控制。普通 Bearer 不因此升级为管理员。仅 LAN 管理连接可以使用自身 Token 分享 LAN、轮换共享凭据（`shareLan` / `rotateRemoteToken`）；SSH 不分享临时转发地址。实际配对和设备管理由目标本机执行，不向远端开放 MCP 管理或图形操控。
 
 无头 CLI 使用[独立回环控制口](../crates/tukad-rs/src/api/remote_access/local.rs)，核对实例、启动代次、PID 和每次启动更换的凭据。控制口只提供接入所需操作，不代理通用 API。`remoteAccess.headlessEnabled` 和 `remoteAccess.tunnel.headlessEnabled` 独立于桌面开关，缺省均关闭；两种启动方式复用同一档案内的中继身份和授权记录。
 
@@ -115,7 +115,7 @@ flowchart LR
 | --- | --- |
 | 业务 Bearer | 先读取 `GET /api/chat/capabilities`，普通会话、媒体及 SSE 保持原权限。 |
 | `Authorization: Tuka-Instance <同一个普通实例 Token>` | 直连和 SSH 在引擎声明 `features.instanceManagementV1` 后二次探测 `permissions`。持有实例凭据的管理连接可重置共享 Token。 |
-| 公网中继 V2 设备 Bearer | 所有有效配对（含存量）均可管理实例，`X-Tuka-Client` 仅用于展示。桌面端保留首次能力探测的 `permissions`，不发 `Tuka-Instance`。设备不能读取或重置共享 Token。 |
+| 公网中继 V3 设备 Bearer | 所有有效的 V3 配对均可管理实例，`X-Tuka-Client` 仅用于展示。桌面端保留首次能力探测的 `permissions`，不发 `Tuka-Instance`。设备不能读取或重置共享 Token。 |
 | 本机内部管理员 | 仍与远程身份分离；原始密钥显示、私有事件和本机专属 Artifact 路径恢复不因可编辑设置而开放。 |
 
 两类远程管理请求均拒绝代理用户头、重复鉴权及查询串 `token` / `ticket`，权限按实际加载的服务裁剪。中继配对码生成、设备列表和单设备撤销仅限目标本机。`PUT /api/chat/settings` 的远程管理请求携带 `If-Match`，在设置写锁内核对 `revision`；缺失或过期返回 409。为兼容 Android，中继 Bearer 仅提交 `defaultModel` 且未带 `If-Match` 时沿用普通模型切换路径；带版本的请求不降级。
@@ -281,7 +281,7 @@ macOS / Windows 桌面版新建会话库默认加密，既有明文库需显式�
 ├── config.json                  # 本地配置与密钥（Unix 0600，界面返回脱敏视图）
 ├── desktop-ui.json              # 桌面端主题、侧栏/检视器开关与窗口位置记忆
 ├── desktop.lock / desktop.pid   # 单实例进程锁
-├── relay-devices.json           # 已配对设备授权摘要，不含一次性配对码
+├── relay-devices-v3.json           # 已配对设备授权摘要，不含一次性配对码
 ├── relay-endpoint.json          # 无头本机控制口与临时凭据（私有，退出时清理）
 ├── computer-endpoint.json       # 主监听地址与凭据（私有；无头主监听不具备本机权限）
 ├── browser-extension/           # 自动生成的 Tuka Browser Bridge MV3 扩展（含本地令牌）

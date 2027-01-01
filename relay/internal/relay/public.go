@@ -2,12 +2,12 @@ package relay
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"net/http"
@@ -224,23 +224,25 @@ func (r *Relay) register(w http.ResponseWriter, req *http.Request, source, token
 	}()
 	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.HandshakeTimeout)
 	defer cancel()
-	ws.SetReadLimit(256)
+	// TLS SignatureScheme || raw ML-DSA public key || FIPS 204 signature.
+	const proofSize = 2 + mldsa.MLDSA65PublicKeySize + mldsa.MLDSA65SignatureSize
+	ws.SetReadLimit(proofSize)
 	nonce := make([]byte, 32)
 	rand.Read(nonce)
 	if ws.Write(ctx, websocket.MessageBinary, nonce) != nil {
 		return
 	}
 	typ, proof, err := ws.Read(ctx)
-	if err != nil || typ != websocket.MessageBinary || len(proof) <= 65 {
+	if err != nil || typ != websocket.MessageBinary || len(proof) != proofSize || binary.BigEndian.Uint16(proof) != 0x0905 {
 		return
 	}
-	x, y := elliptic.Unmarshal(elliptic.P256(), proof[:65])
-	if x == nil {
+	const end = 2 + mldsa.MLDSA65PublicKeySize
+	pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), proof[2:end])
+	if err != nil {
 		return
 	}
-	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
-	digest := sha256.Sum256(append([]byte("tuka-relay-auth-v2\x00"+strings.ToLower(req.Host)+"\x00"), nonce...))
-	if !ecdsa.VerifyASN1(pub, digest[:], proof[65:]) {
+	challenge := append([]byte("tuka-relay-auth-v3\x00"+strings.ToLower(req.Host)+"\x00"), nonce...)
+	if mldsa.Verify(pub, challenge, proof[end:], nil) != nil {
 		return
 	}
 	der, err := x509.MarshalPKIXPublicKey(pub)

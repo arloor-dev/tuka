@@ -190,7 +190,7 @@ class AgentRepository internal constructor(
                 .build()
             return json.decodeFromString<TukaCapabilitiesResponse>(execute(request, probeClient)) to manager
         }
-        if (target.isRelayV2) return probe(false)
+        if (target.isRelayTarget) return probe(false)
         return try {
             probe(true)
         } catch (e: ApiException) {
@@ -227,16 +227,16 @@ class AgentRepository internal constructor(
                 baseUrl = normalized,
                 token = trimmedToken,
             )
-            val isRelayV2 = probeTarget.isRelayV2
+            val isRelayTarget = probeTarget.isRelayTarget
             try {
-                if (!isRelayV2) execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
+                if (!isRelayTarget) execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
                 val (caps, manager) = probeCapabilities(probeTarget, normalized)
                 targets.value.targets.filter { it.baseUrl == normalized && it.token == trimmedToken }.forEach {
                     healthRegistry.recordOnline(it, caps, directManagerAuth = manager)
                 }
                 caps
             } catch (e: ApiException) {
-                if (isRelayV2 && e.statusCode == 401) {
+                if (isRelayTarget && e.statusCode == 401) {
                     throw ApiException("配对码已过期、已被使用或授权已撤销，请在目标端重新生成配对码", statusCode = 401)
                 }
                 throw e
@@ -250,7 +250,7 @@ class AgentRepository internal constructor(
                 healthRegistry.recordOnline(target, caps, directManagerAuth = manager)
                 caps
             } catch (e: ApiException) {
-                if (target.isRelayV2 && e.statusCode == 401) {
+                if (target.isRelayTarget && e.statusCode == 401) {
                     throw ApiException("本设备授权已被目标端撤销，请编辑该目标并粘贴新配对码重新配对", statusCode = 401)
                 }
                 throw e
@@ -1186,9 +1186,10 @@ internal fun Throwable.isTransientReadFailure(): Boolean {
 
 private fun transportFailure(error: IOException, request: Request, status: Int? = null): ApiException {
     val message = when {
+        request.header("Authorization")?.startsWith("Bearer t2.") == true -> "旧版中继已停用，请重新扫码配对 V3"
         error.hasCertificateFailure() -> "TLS 证书或设备公钥校验失败，请检查连接目标"
         error is SocketTimeoutException -> "连接目标 Tuka 超时，请检查目标是否在线"
-        request.header("Authorization")?.startsWith("Bearer t2.") == true -> "中继连接中断，请稍后刷新"
+        request.header("Authorization")?.startsWith("Bearer t3.") == true -> "中继连接中断，请稍后刷新"
         else -> "网络连接中断，请检查目标是否在线"
     }
     return ApiException(message, error, status)

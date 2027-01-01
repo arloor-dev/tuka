@@ -5605,7 +5605,7 @@ pub fn resolve_remote_pairing_targets(
 ) -> ((String, String), (String, String)) {
     let relay = if reqwest::Url::parse(&revealed.relay_connect_url).is_ok_and(|link| {
         link.query_pairs()
-            .any(|(key, value)| key == "v" && value == "2")
+            .any(|(key, value)| key == "v" && value == "3")
             && !link.query_pairs().any(|(key, _)| key == "token")
     }) {
         (
@@ -5759,7 +5759,7 @@ pub fn build_remote_access_payload(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayV2Action {
+pub enum RelayV3Action {
     RefreshDevices,
     RequestRevokeDevice { id: String, label: SharedString },
     ToggleClearAccessToken(bool),
@@ -6069,7 +6069,7 @@ pub fn render_remote_panel<T: 'static>(
     on_toggle_lan_pairing: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_token_reveal: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_rotate_token: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
-    on_relay_v2_action: impl Fn(&mut T, RelayV2Action, &mut Window, &mut Context<T>) + Clone + 'static,
+    on_relay_v3_action: impl Fn(&mut T, RelayV3Action, &mut Window, &mut Context<T>) + Clone + 'static,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -6242,7 +6242,7 @@ pub fn render_remote_panel<T: 'static>(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("请检查 /tunnel/v2/connect 与 /i/ 的 WebSocket 转发、中继接入令牌或 TUKA_RELAY_ALLOWED_IDS 白名单。"),
+                        .child("请检查 /tunnel/v3/connect 与 /i/ 转发、接入令牌或 TUKA_RELAY_ALLOWED_IDS。V2 升级后请更新白名单指纹并重新配对。"),
                 )
                 .child(
                     h_flex()
@@ -6250,7 +6250,7 @@ pub fn render_remote_panel<T: 'static>(
                         .gap_2()
                         .flex_wrap()
                         .child(
-                            Button::new("remote-v2-error-readme")
+                            Button::new("remote-v3-error-readme")
                                 .link()
                                 .xsmall()
                                 .label("查看配置文档 ↗")
@@ -6377,7 +6377,7 @@ pub fn render_remote_panel<T: 'static>(
             .child(Input::new(&inputs.remote_relay_url))
             .child(
                 a11y_label(
-                    "remote-tunnel-v2-relay-helper",
+                    "remote-tunnel-v3-relay-helper",
                     "填写自建中继的 HTTPS 地址（例如 https://relay.example.com）；更换地址时请同时更换或清除旧令牌。",
                 )
                 .w_full()
@@ -6395,7 +6395,7 @@ pub fn render_remote_panel<T: 'static>(
         .font_medium(),
     );
     if has_access_token {
-        let toggle = on_relay_v2_action.clone();
+        let toggle = on_relay_v3_action.clone();
         let clear_btn = Button::new("remote-relay-clear-access-token");
         let clear_btn = if clearing {
             clear_btn.secondary()
@@ -6414,7 +6414,7 @@ pub fn render_remote_panel<T: 'static>(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     toggle(
                         this,
-                        RelayV2Action::ToggleClearAccessToken(!clearing),
+                        RelayV3Action::ToggleClearAccessToken(!clearing),
                         window,
                         cx,
                     );
@@ -6459,7 +6459,7 @@ pub fn render_remote_panel<T: 'static>(
     }
     relay_form = relay_form.child(token_field);
 
-    let refresh = on_relay_v2_action.clone();
+    let refresh = on_relay_v3_action.clone();
     let mut devices_section = v_flex()
         .w_full()
         .min_w_0()
@@ -6485,7 +6485,7 @@ pub fn render_remote_panel<T: 'static>(
                         .secondary()
                         .label("刷新")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            refresh(this, RelayV2Action::RefreshDevices, window, cx)
+                            refresh(this, RelayV3Action::RefreshDevices, window, cx)
                         })),
                 ),
         );
@@ -6500,7 +6500,7 @@ pub fn render_remote_panel<T: 'static>(
         );
     } else {
         for (index, (id, device)) in devices.into_iter().enumerate() {
-            let revoke = on_relay_v2_action.clone();
+            let revoke = on_relay_v3_action.clone();
             let id = id.clone();
             let short_id: String = id.chars().take(8).collect();
             let label = SharedString::from(format!(
@@ -6554,7 +6554,7 @@ pub fn render_remote_panel<T: 'static>(
                             .danger()
                             .label("撤销")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let action = RelayV2Action::RequestRevokeDevice {
+                                let action = RelayV3Action::RequestRevokeDevice {
                                     id: id.clone(),
                                     label: label.clone(),
                                 };
@@ -8312,7 +8312,7 @@ mod tests {
             token: "shared-token".into(),
             relay_base_url: format!("https://relay.example.com/i/{id}"),
             relay_connect_url: format!(
-                "tuka://connect?v=2&url=https%3A%2F%2Frelay.example.com%2Fi%2F{id}&pair={pair}"
+                "tuka://connect?v=3&url=https%3A%2F%2Frelay.example.com%2Fi%2F{id}&pair={pair}"
             ),
             lan_base_url: "http://192.168.1.20:18789".into(),
             lan_connect_url:

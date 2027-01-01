@@ -179,7 +179,7 @@ impl Client {
         let settings = self.request("/api/chat/settings", None).await?;
         let tunnel = &settings["settings"]["remoteAccess"]["tunnel"];
         if tunnel["enabled"] != true {
-            eprintln!("请先在桌面端「设置 → 远程访问」启用公网中继 V2");
+            eprintln!("请先在桌面端「设置 → 远程访问」启用公网中继 V3");
             return Err(Error::Config);
         }
         let status = self.request("/api/chat/remote/status", None).await?;
@@ -246,7 +246,7 @@ fn validate_pair(result: &Value, tunnel: &Value) -> Result<String> {
         || base.fragment().is_some()
         || !base.username().is_empty()
         || base.password().is_some()
-        || field("v")? != "2"
+        || field("v")? != "3"
         || code.len() != 64
         || !code.bytes().all(|b| b.is_ascii_hexdigit())
         || tunnel["publicBaseUrl"] != field("url")?
@@ -259,7 +259,7 @@ fn validate_pair(result: &Value, tunnel: &Value) -> Result<String> {
 #[derive(Parser)]
 #[command(
     bin_name = "tukad pair",
-    about = "Print a one-time Relay V2 link from the running local daemon."
+    about = "Print a one-time Relay V3 link from the running local daemon."
 )]
 struct Pair {
     #[arg(long)]
@@ -549,7 +549,7 @@ async fn mcp(client: Client) -> Result<()> {
 #[derive(Parser)]
 #[command(
     bin_name = "tukad relay",
-    about = "Configure Relay V2 on this profile's local headless service"
+    about = "Configure Relay V3 on this profile's local headless service"
 )]
 struct RelayArgs {
     #[arg(long, global = true)]

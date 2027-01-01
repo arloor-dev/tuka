@@ -24,6 +24,11 @@ use tokio_tungstenite::{
     },
 };
 
+// Retired V2 credentials must never fall through to a direct HTTP request.
+pub fn is_credential(token: &str) -> bool {
+    token.starts_with("t3.") || token.starts_with("t2.")
+}
+
 pub fn pin(base: &str) -> Result<String> {
     let url = Url::parse(base)?;
     let id = url.path().strip_prefix("/i/").unwrap_or("");
@@ -102,15 +107,18 @@ impl ServerCertVerifier for Pinned {
         cert: &CertificateDer<'_>,
         sig: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
+        if sig.scheme != SignatureScheme::ML_DSA_65 {
+            return Err(Error::General("中继仅接受 ML-DSA-65 签名".into()));
+        }
         rustls::crypto::verify_tls13_signature(
             msg,
             cert,
             sig,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -127,20 +135,26 @@ impl Drop for Relay {
 
 impl Relay {
     pub async fn open(base: &str, token: &str) -> Result<Self> {
+        ensure!(
+            !token.starts_with("t2."),
+            "旧版中继已停用，请重新扫码配对 V3"
+        );
         let id = pin(base)?;
         ensure!(
-            token.starts_with(&format!("t2.{id}.")),
+            token.starts_with(&format!("t3.{id}.")),
             "中继身份已变更，请重新扫码"
         );
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned(id)))
-        .with_no_client_auth();
+        use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![kx_group::MLKEM768];
+        provider.cipher_suites = vec![cipher_suite::TLS13_AES_256_GCM_SHA384];
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned(id)))
+            .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let http = Client::builder()
             .no_proxy()
@@ -219,6 +233,7 @@ async fn bridge(
             };
             client
                 .http1_only()
+                .min_tls_version(reqwest::tls::Version::TLS_1_3)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
         })
@@ -344,14 +359,25 @@ mod tests {
         .await?
     }
 
+    #[tokio::test]
+    async fn retired_credentials_cannot_use_direct_http_or_open_a_relay() {
+        let pin = "a".repeat(64);
+        let base = format!("https://relay.example/i/{pin}");
+        let token = format!("t2.{pin}.fixture");
+        assert!(is_credential(&token));
+        assert!(Relay::open(&base, &token).await.is_err());
+        assert!(pairing(&format!("tuka://connect?v=1&url={base}&token={token}")).is_err());
+    }
+
     #[test]
     fn secure_pairing_binds_generated_credential_to_pin() {
         let id = "b".repeat(64);
         let base = format!("https://relay.example/i/{id}");
-        let link = format!("tuka://connect?v=2&url={base}&pair={}", "a".repeat(64));
+        let link = format!("tuka://connect?v=3&url={base}&pair={}", "a".repeat(64));
         let (_, url, token) = pairing(&link).unwrap();
         assert_eq!(url, base);
-        assert!(token.starts_with(&format!("t2.{id}.")));
+        assert!(pairing(&link.replace("v=3", "v=2")).is_err());
+        assert!(token.starts_with(&format!("t3.{id}.")));
         assert_ne!(token, pairing(&link).unwrap().2);
         assert!(pairing(&link.replace("https:", "http:")).is_err());
         assert!(pairing(&format!("{link}&v=1")).is_err());

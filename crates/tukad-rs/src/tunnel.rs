@@ -1,4 +1,4 @@
-//! Relay V2. The public relay only carries encrypted streams. Plain LAN
+//! Relay V3. The public relay only carries encrypted streams. Plain LAN
 //! credentials are never accepted on these streams.
 use super::*;
 use crate::remote::field;

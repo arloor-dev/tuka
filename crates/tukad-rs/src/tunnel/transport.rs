@@ -34,6 +34,7 @@ async fn challenge(ws: &mut Socket) -> Op<[u8; 32]> {
 pub(super) async fn dial(cfg: &Config) -> Op<Socket> {
     let builder = reqwest::Client::builder()
         .http1_only()
+        .tls_version_min(reqwest::tls::Version::TLS_1_3)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HANDSHAKE);
     #[cfg(test)]
@@ -50,7 +51,7 @@ pub(super) async fn dial(cfg: &Config) -> Op<Socket> {
     let key = generate_key();
     let authority = cfg.relay.split_once("://").ok_or(UNAVAILABLE)?.1;
     let mut request = client
-        .get(format!("https://{authority}/tunnel/v2/connect"))
+        .get(format!("https://{authority}/tunnel/v3/connect"))
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Key", &key)
@@ -67,7 +68,7 @@ pub(super) async fn dial(cfg: &Config) -> Op<Socket> {
     })?;
     match response.status().as_u16() {
         401 | 403 => return Err(AUTH),
-        404 | 410 => return Err(Failure("中继不支持 V2 协议或未开放 /tunnel/v2/connect")),
+        404 | 410 => return Err(Failure("中继不支持 V3 协议或未开放 /tunnel/v3/connect")),
         429 => return Err(Failure("Relay 握手限流，稍后重试")),
         101 if response
             .headers()

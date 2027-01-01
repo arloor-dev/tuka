@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Local, isolated Relay V2 interoperability fixture. --desktop additionally runs
+"""Local, isolated Relay V3 interoperability fixture. --desktop additionally runs
 live_relay on the native Desktop test host (on macmini use caffeinate -diu).
 Runtime processes never inherit account, provider, proxy or daemon credentials.
 """
 
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -137,7 +138,7 @@ def model():
             thread.join()
 
 
-def fixture(tmp, desktop):
+def fixture(tmp, desktop, android, emulator):
     suffix = ".exe" if os.name == "nt" else ""
     relay = tmp / ("relay" + suffix)
     probe = tmp / ("probe" + suffix)
@@ -338,7 +339,7 @@ def fixture(tmp, desktop):
             stderr=sp.PIPE,
             timeout=60,
         )
-        require(not p.returncode, "V2 " + mode + " (" + str(p.returncode) + ")")
+        require(not p.returncode, "V3 " + mode + " (" + str(p.returncode) + ")")
 
     def live_client(target, link):
         raw = run(
@@ -405,6 +406,41 @@ def fixture(tmp, desktop):
         print("PASS: whitelist registration, HTTP/2 device pairing and replay rejection", flush=True)
         if desktop:
             live_client("headless", pair("desktop"))
+        if android:
+            gradle = "gradlew.bat" if os.name == "nt" else "./gradlew"
+            test = "com.arloor.tuka.core.agent.RelayTransportTest"
+            task = "testProdDebugUnitTest"
+            build_env = {k: v for k, v in os.environ.items() if k.upper() in {
+                "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME",
+                "HOME", "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "TMPDIR", "TMP", "TEMP",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "LANG", "LC_ALL",
+            }}
+            run(
+                "Android liveRelay",
+                [gradle, ":app:" + task, "--tests", test + ".liveRelay", "--rerun"],
+                cwd=ROOT / "android", timeout=600,
+                env=dict(build_env, TUKA_TEST_PAIR=str(pair("android")), TUKA_TEST_RELAY_CA=str(ca)),
+            )
+            report = ROOT / "android/app/build/test-results" / task / ("TEST-" + test + ".xml")
+            require('name="liveRelay"' in report.read_text() and '<skipped' not in report.read_text(),
+                    "Android liveRelay did not execute")
+            print("PASS: Android JVM client via Relay to headless", flush=True)
+        if emulator:
+            require(emulator.startswith("emulator-"), "isolated emulator required")
+            adb = ["adb", "-s", emulator]
+            port = "tcp:" + addr.split(":")[1]
+            run("adb reverse", [*adb, "reverse", "--no-rebind", port, port])
+            try:
+                output = run("Android instrumentation", [
+                    *adb, "shell", "am", "instrument", "-w", "-e", "class",
+                    "com.arloor.tuka.core.agent.RelayV3Test", "-e", "relayPort", port[4:],
+                    "-e", "relayPin", pin, "-e", "relayCA", base64.b64encode(ca.read_bytes()).decode(),
+                    "com.arloor.tuka.debug.test/androidx.test.runner.AndroidJUnitRunner",
+                ])
+                require(b"OK (1 test)" in output, "Android emulator handshake")
+                print("PASS: Android emulator HTTP/2, AES-256-GCM and pin mismatch rejection", flush=True)
+            finally:
+                run("remove adb reverse", [*adb, "reverse", "--remove", port])
         primary = json.loads((data / "computer-endpoint.json").read_bytes())
         settings = direct(primary, "settings")["settings"]
         direct(
@@ -528,11 +564,13 @@ def main():
         action="store_true",
         help="also run Desktop live_relay on the authorized native test host",
     )
+    parser.add_argument("--android", action="store_true", help="run the Android OkHttp client on the JVM")
+    parser.add_argument("--emulator", help="adb serial of an isolated emulator with the debug and test APKs installed")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         with tempfile.TemporaryDirectory(prefix="tuka-live-relay-") as tmp:
-            fixture(Path(tmp).resolve(), args.desktop)
+            fixture(Path(tmp).resolve(), args.desktop, args.android, args.emulator)
     except Exception as e:  # noqa: BLE001 — redact all errors at the process boundary
         # Never print third-party exceptions which may include response data or argv.
         print("FAIL:", str(e) if isinstance(e, Failed) else type(e).__name__, file=sys.stderr)

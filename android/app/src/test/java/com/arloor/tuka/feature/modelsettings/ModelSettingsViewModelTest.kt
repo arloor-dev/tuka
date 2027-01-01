@@ -138,7 +138,7 @@ class ModelSettingsViewModelTest {
     }
 
     @Test fun relayAndLimitedPermissionsAlwaysUseBearer() = runBlocking {
-        val relay = target.copy(token = "t2." + "a".repeat(64) + ".fixture")
+        val relay = target.copy(token = "t3." + "a".repeat(64) + ".fixture")
         assertEquals("Bearer ${relay.token}", relay.authorization(true))
         edit = false
         assertFalse(launchPage().editable)

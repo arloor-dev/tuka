@@ -2,9 +2,7 @@ package relay
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -19,19 +17,50 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
+func TestV3RejectsOldRouteAndMalformedProof(t *testing.T) {
+	_, srv, _ := newTestRelay(t, Config{AllowAnonymous: true})
+	r, err := http.Get(srv.URL + "/tunnel/v2/connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatal("V2 route still enabled")
+	}
+	const size = 2 + mldsa.MLDSA65PublicKeySize + mldsa.MLDSA65SignatureSize
+	for _, n := range []int{137, size - 1, size, size + 1} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ws, _, err := websocket.Dial(ctx, srv.URL+tunnelConnectPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ws.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := ws.Write(ctx, websocket.MessageBinary, make([]byte, n)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ws.Read(ctx); err == nil || ctx.Err() != nil {
+			t.Fatal("unexpected response to malformed proof")
+		}
+		ws.CloseNow()
+		cancel()
+	}
+}
+
 func TestPublicProofAndBridge(t *testing.T) {
 	_, srv, _ := newTestRelay(t, Config{AllowAnonymous: true})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	base := "ws" + strings.TrimPrefix(srv.URL, "http")
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
-	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	der, _ := x509.MarshalPKIXPublicKey(key.PublicKey())
 	hash := sha256.Sum256(der)
 	id := hex.EncodeToString(hash[:])
-	ws, _, err := websocket.Dial(ctx, base+"/tunnel/v2/connect", nil)
+	ws, _, err := websocket.Dial(ctx, base+"/tunnel/v3/connect", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,9 +69,12 @@ func TestPublicProofAndBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256(append([]byte("tuka-relay-auth-v2\x00"+srv.Listener.Addr().String()+"\x00"), nonce...))
-	sig, _ := ecdsa.SignASN1(rand.Reader, key, digest[:])
-	proof := append(elliptic.Marshal(key.Curve, key.X, key.Y), sig...)
+	challenge := append([]byte("tuka-relay-auth-v3\x00"+srv.Listener.Addr().String()+"\x00"), nonce...)
+	sig, err := key.Sign(nil, challenge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := append(append([]byte{9, 5}, key.PublicKey().Bytes()...), sig...)
 	if err := ws.Write(ctx, websocket.MessageBinary, proof); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +87,7 @@ func TestPublicProofAndBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ym.Close()
-	replay, _, err := websocket.Dial(ctx, base+"/tunnel/v2/connect", nil)
+	replay, _, err := websocket.Dial(ctx, base+"/tunnel/v3/connect", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,11 +125,11 @@ func TestPublicProofAndBridge(t *testing.T) {
 	}
 	resp.Body.Close()
 	if resp.StatusCode != 404 {
-		t.Fatal("v2 routes exposed as plain HTTP")
+		t.Fatal("v3 routes exposed as plain HTTP")
 	}
 }
 
-func registerDevice(t *testing.T, srv *httptest.Server, key *ecdsa.PrivateKey, token string, denied bool) string {
+func registerDevice(t *testing.T, srv *httptest.Server, key *mldsa.PrivateKey, token string, denied bool) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -114,9 +146,13 @@ func registerDevice(t *testing.T, srv *httptest.Server, key *ecdsa.PrivateKey, t
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256(append([]byte("tuka-relay-auth-v2\x00"+srv.Listener.Addr().String()+"\x00"), nonce...))
-	sig, _ := ecdsa.SignASN1(rand.Reader, key, digest[:])
-	if err := ws.Write(ctx, websocket.MessageBinary, append(elliptic.Marshal(key.Curve, key.X, key.Y), sig...)); err != nil {
+	challenge := append([]byte("tuka-relay-auth-v3\x00"+srv.Listener.Addr().String()+"\x00"), nonce...)
+	sig, err := key.Sign(nil, challenge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := append(append([]byte{9, 5}, key.PublicKey().Bytes()...), sig...)
+	if err := ws.Write(ctx, websocket.MessageBinary, proof); err != nil {
 		t.Fatal(err)
 	}
 	_, ack, err := ws.Read(ctx)
@@ -139,8 +175,8 @@ func registerDevice(t *testing.T, srv *httptest.Server, key *ecdsa.PrivateKey, t
 
 func TestAccessAndStreamLimits(t *testing.T) {
 	token := strings.Repeat("x", 20)
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	key, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	der, _ := x509.MarshalPKIXPublicKey(key.PublicKey())
 	hash := sha256.Sum256(der)
 	id := hex.EncodeToString(hash[:])
 	for _, anonymous := range []bool{false, true} {
@@ -153,14 +189,14 @@ func TestAccessAndStreamLimits(t *testing.T) {
 		if registerDevice(t, srv, key, "", false) != id {
 			t.Fatal("wrong fingerprint")
 		}
-		other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		other, _ := mldsa.GenerateKey(mldsa.MLDSA65())
 		registerDevice(t, srv, other, "", !anonymous)
 		count := 10
 		if anonymous {
 			count = 1
 		}
 		for range count {
-			k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			k, _ := mldsa.GenerateKey(mldsa.MLDSA65())
 			registerDevice(t, srv, k, token, false)
 		}
 		for i := 0; i < 17; i++ {

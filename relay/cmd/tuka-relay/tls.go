@@ -65,7 +65,7 @@ func relayTLS(ctx context.Context, logger *slog.Logger, interval time.Duration) 
 		}
 	}()
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion: tls.VersionTLS13,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return current.Load(), nil
 		},

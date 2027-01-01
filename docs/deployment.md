@@ -12,7 +12,7 @@ flowchart LR
 
     Proxy -->|"tuka.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:stock-vite"]
     Proxy -->|"tuka.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
-    Proxy -->|"HTTPS / WSS\nrelay.example.com/tunnel/v2/connect\n& /i/<fingerprint>/e2e"| Relay["Compose: tuka-relay\n127.0.0.1:4580\nquay.io/arloor/app:tuka-relay"]
+    Proxy -->|"HTTPS / WSS\nrelay.example.com/tunnel/v3/connect\n& /i/<fingerprint>/e2e"| Relay["Compose: tuka-relay\n127.0.0.1:4580\nquay.io/arloor/app:tuka-relay"]
     DesktopPC["桌面端本机 Rust tukad\n中继配对入口"] ==>|"出站 WSS 443 + yamux"| Proxy
 
     BFF -->|GitHub API| GH["GitHub Releases\narloor-dev/tuka (release.apk)"]
@@ -72,16 +72,18 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
   - `curl -fsS https://tuka.arloor.com/mobile-api/healthz` → `{"ok":true}`
   - `curl -fsS "https://tuka.arloor.com/mobile-api/api/mobile/app-release?currentVersion=0.1.10&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+android.code.N`（兼容历史 `vX.Y.Z+code.N`）与 `release.apk` 下载地址。
 
-### 3.2.1 公网加密中继 V2（`tuka-relay` / `relay/`）
+### 3.2.1 公网加密中继 V3（`tuka-relay` / `relay/`）
+
+**V2 不兼容**：需要 Go 1.27+、升级反代注册路由、替换白名单指纹并重新配对，见[迁移步骤](../relay/README.md#从-v2-升级不兼容)。
 
 桌面托管或无头 `tukad` 通过 WSS 主动注册在线路由，手机和其他桌面端直接连接 Relay。内层 TLS 1.3 在目标 `tukad` 终止。局域网监听保持独立，公网中继默认关闭。
 
 - **首次安装**。将 [Compose 模板](../deploy/stack/compose.yaml) 中的 `tuka-relay` 合并到宿主机的 `/opt/tuka-stack/compose.yaml`，填写证书域名和目录。准备 `/etc/tuka-stack/tuka-tunnel.env`，权限设为 `0600`。模板使用独立的 `env_file`，请勿提交该文件。
 - **鉴权模式**。默认 `TUKA_RELAY_ALLOW_ANONYMOUS=false`。至少配置一项，可同时配置。缺失时服务拒绝启动。
   - `TUKA_RELAY_ACCESS_TOKENS` 使用逗号分隔的 `名称=令牌`。令牌至少 16 个字符，名称和令牌均不可重复。桌面端只填令牌值。提供错误令牌会在 WebSocket 升级前返回 401。
-  - `TUKA_RELAY_ALLOWED_IDS` 使用逗号分隔的设备公钥指纹。在桌面端「设置 → 远程访问 → 公网中继」直接复制本机设备指纹（64 位小写十六进制），无需先配置中继。白名单内的设备无需令牌；若已保存令牌，改用白名单时点「清除令牌」并保存。两种方式都需要通过 P-256 随机挑战签名。
+  - `TUKA_RELAY_ALLOWED_IDS` 使用逗号分隔的设备公钥指纹。在桌面端「设置 → 远程访问 → 公网中继」直接复制本机设备指纹（64 位小写十六进制），无需先配置中继。白名单内的设备无需令牌；若已保存令牌，改用白名单时点「清除令牌」并保存。两种方式都需要通过 ML-DSA-65 随机挑战签名。
 - **限额**。鉴权模式不限制隧道、并发流、注册与握手速率、每日流量或带宽。显式设置 `TUKA_RELAY_ALLOW_ANONYMOUS=true` 会向任意能证明持有设备私钥的设备开放注册，此时所有连接均受[匿名配额](../relay/README.md#匿名模式配额)约束。仅在可信入口覆盖转发头后开启 `TUKA_RELAY_TRUST_PROXY=true`。
-- **路由**。反代保留原始 Host（含非标准端口）和 WebSocket Upgrade。桌面端连接 `/tunnel/v2/connect`，客户端连接 `/i/<设备指纹>/e2e`，客户端外层不得携带 Authorization。业务鉴权仅在内层完成。请勿对外开放 `/_relay/`。
+- **路由**。反代保留原始 Host（含非标准端口）和 WebSocket Upgrade。桌面端连接 `/tunnel/v3/connect`，客户端连接 `/i/<设备指纹>/e2e`，客户端外层不得携带 Authorization。业务鉴权仅在内层完成。请勿对外开放 `/_relay/`。
 - **构建与部署**：在开发机设置 `REMOTE` 为 SSH 目标，例如 `REMOTE=deploy@host.example.com ./relay/deploy.sh`。[脚本](../relay/deploy.sh) 在本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`），`relay/Dockerfile` 仅 `COPY --chmod=0755 build/tuka-relay`，推送 `quay.io/arloor/app:tuka-relay` 后由宿主机拉取并更新 Compose 的 `tuka-relay` 服务。禁止把源码拷到生产机或在其上编译。
 - **变更与验收**。修改环境文件后执行 `docker compose up -d --force-recreate tuka-relay`。验证本机探活、桌面端「已连接」状态、一次性配对和配对后的 SSE。中继离线设备返回 503，普通 HTTP 业务路径返回 404。若变更失败，恢复上次可用的镜像和配置。
 - **配对**。在桌面端「设置 → 远程访问 → 公网中继」填写已部署中继的 HTTPS 地址。桌面端配对码有效期 5 分钟，`tukad pair` 默认 4 小时。每次生成覆盖尚未使用的旧码，重启 `tukad` 后失效。
@@ -108,15 +110,15 @@ tukad pair --ttl 30m
 
 - **中继注册**：也可不用白名单，在 `relay enable` 后加 `--access-token-stdin` 从受保护的标准输入读取一行接入令牌。不要将令牌写进参数或日志。同一地址省略令牌会保留旧值；切换主机或端口须换新令牌，或用互斥的 `--clear-access-token` 清除旧值。启用只表示已保存并开始连接，`error` 时检查证书、网络、指纹白名单和接入令牌。
 - **设备配对**：将 `pair` 输出的一次性链接私下交给可信 Desktop 或 Android 导入。默认 4 小时，可选 1 分钟至 30 天；新码覆盖旧码，未用的码重启失效。配对即授予实例管理权限，可修改模型、OAuth、微信/飞书和远程访问等设置。OAuth 在发起登录的桌面浏览器完成。能执行终端或命令的用户具有宿主账号能力，本机 CLI 不是同一账号内的安全沙箱。
-- **凭据分离**：主监听由 `--addr` 决定，需固定直连时通过 `TUKA_DAEMON_TOKEN` 或 `--token-stdin` 注入稳定的高强度凭据（至少 32 字节）。不要拿它生成 LAN 配对链接。在桌面远程设置启用独立 LAN 时另选端口，监听成功后在目标执行 `tukad lan pair`。V1 链接含共享 Token，V2 则是一机一凭据；两者都不同于中继注册令牌。
+- **凭据分离**：主监听由 `--addr` 决定，需固定直连时通过 `TUKA_DAEMON_TOKEN` 或 `--token-stdin` 注入稳定的高强度凭据（至少 32 字节）。不要拿它生成 LAN 配对链接。在桌面远程设置启用独立 LAN 时另选端口，监听成功后在目标执行 `tukad lan pair`。V1 链接含共享 Token，V3 则是一机一凭据；两者都不同于中继注册令牌。
 - **断连与撤销**：切换或关闭正在使用的入口可能先断开。保留 SSH 或本机访问，用 `tukad relay status` 核对后再修正地址。`tukad relay disable` 停止注册但保留身份及已授权设备。`tukad relay devices` 列出设备，`tukad relay revoke <ID>` 撤销单台；`tukad lan rotate --yes` 重置共享 Token 并撤销**全部**中继设备，不影响主凭据。主凭据泄露需另行在宿主更换并重启。
-- **保存和恢复**：保护整个数据目录，包括 `config.json`、`instance-id`、`relay-devices.json` 和数据库。不要向其他机器复制在线身份或公开发现文件。身份损坏时从同一实例的可信备份恢复，不要将旧授权移植到新实例。
+- **保存和恢复**：保护整个数据目录，包括 `config.json`、`instance-id`、`relay-devices-v3.json` 和数据库。不要向其他机器复制在线身份或公开发现文件。身份损坏时从同一实例的可信备份恢复，不要将旧授权移植到新实例。
 - **外部托管重启**：默认禁用。仅当守护程序会在进程**正常退出**后自动拉起时，才给服务启动命令追加 `--external-managed-restart`。只在失败时重启的策略不够。引擎不检测托管配置，也不自行拉起；声明错误会导致停机。保持数据卷、监听和主凭据稳定，核对重启后实例 ID 不变、`bootId` 已更新。运行中或等待答复时先处理任务，不要反复触发重启。
 
 <a id="relay-tls"></a>
 #### relay 证书权限与 HTTPS 上游
 
-桌面端 Relay 地址填写实际域名，例如 `https://relay.example.com`，已有 `wss://` 地址仍可用。握手统一使用 WSS，回环地址也拒绝 `ws://` 和 `http://`。入口 `proxy.service` 终止公网 TLS，再向 relay 建立独立的 TLS 连接，内层业务数据始终加密。relay 要求 TLS 1.2 及以上，证书缺失、密钥不匹配、过期或域名错误时启动失败。
+桌面端 Relay 地址填写实际域名，例如 `https://relay.example.com`，已有 `wss://` 地址仍可用。握手统一使用 WSS，回环地址也拒绝 `ws://` 和 `http://`。入口 `proxy.service` 终止公网 TLS，再向 relay 建立独立的 TLS 连接，内层业务数据始终加密。relay 要求 TLS 1.3，证书缺失、密钥不匹配、过期或域名错误时启动失败。
 
 **宿主机准备**。核对反代证书目录中的证书链 `fullchain.cer` 和私钥 `key`。Compose 将该目录只读挂载到 `/run/tuka-relay-tls`，直接使用原文件。确认 UID `65532` 未被其他不受信任的服务占用，目录内没有该 UID 可读的其他私钥。不要挂载整个 ACME 账户目录。宿主机需要 Python 3、OpenSSL 和系统 CA，自动修复权限需要 `acl` 软件包。
 
@@ -139,9 +141,9 @@ openssl s_client -connect 127.0.0.1:4580 -servername relay.example.com -verify_h
 
 ```yaml
 relay.example.com:
-  - location: /tunnel/v2/connect
+  - location: /tunnel/v3/connect
     upstream:
-      url_base: "https://relay.example.com:4580/tunnel/v2/connect"
+      url_base: "https://relay.example.com:4580/tunnel/v3/connect"
       connect_to: "127.0.0.1:4580"
       tls_server_name: "relay.example.com"
       version: H1

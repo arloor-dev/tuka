@@ -85,17 +85,17 @@ class TukaTargetAndMediaTest {
     }
 
     @Test
-    fun `parseTukaConnectUri v2 and displayTukaTargetEndpoint format relay summary safely`() {
+    fun `parseTukaConnectUri v3 and displayTukaTargetEndpoint format relay summary safely`() {
         val pin = "a".repeat(64)
         val pair = "b".repeat(64)
         val relayUrl = "https://relay.arloor.com/i/$pin"
-        val v2Uri = "tuka://connect?v=2&url=https%3A%2F%2Frelay.arloor.com%2Fi%2F$pin&pair=$pair&name=MacMini"
-        val parsed = parseTukaConnectUri(v2Uri)
+        val v3Uri = "tuka://connect?v=3&url=https%3A%2F%2Frelay.arloor.com%2Fi%2F$pin&pair=$pair&name=MacMini"
+        val parsed = parseTukaConnectUri(v3Uri)
         assertNotNull(parsed)
-        assertEquals("2", parsed!!.version)
+        assertEquals("3", parsed!!.version)
         assertEquals(relayUrl, parsed.baseUrl)
         assertEquals("MacMini", parsed.name)
-        assertTrue(parsed.token.startsWith("t2.$pin.$pair."))
+        assertTrue(parsed.token.startsWith("t3.$pin.$pair."))
 
         val info = parseRelayEndpointInfo(relayUrl)
         assertEquals(RelayEndpointInfo(host = "relay.arloor.com", fingerprint = pin), info)
@@ -106,7 +106,7 @@ class TukaTargetAndMediaTest {
             baseUrl = relayUrl,
             token = parsed.token,
         )
-        assertTrue(relayTarget.isRelayV2)
+        assertTrue(relayTarget.isRelayTarget)
         assertEquals("relay.arloor.com · 指纹 aaaaaaaa…aaaa", displayTukaTargetEndpoint(relayTarget))
         assertEquals("端到端加密 · 公网中继", displayTukaTargetConnectionSummary(relayTarget))
         assertEquals("自定义直连", displayTukaTargetConnectionSummary(customTarget))

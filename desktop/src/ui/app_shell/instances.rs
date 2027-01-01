@@ -998,9 +998,9 @@ impl TukaApp {
             "输入远端实例 Token"
         };
         let pair_placeholder = if is_edit {
-            "粘贴新的 tuka://connect?v=2... 配对链接"
+            "粘贴新的 tuka://connect?v=3... 配对链接"
         } else {
-            "粘贴 tuka://connect?v=2... 配对链接"
+            "粘贴 tuka://connect?v=3... 配对链接"
         };
         let mut form = Form {
             mode,
@@ -1105,7 +1105,7 @@ impl TukaApp {
         }
         match targets::pairing(&raw) {
             Ok((name, url, token)) => {
-                if token.starts_with("t2.") {
+                if token.starts_with("t3.") {
                     let Some((relay_host, fingerprint)) =
                         crate::relay_transport::endpoint_info(&url)
                     else {
@@ -1171,7 +1171,7 @@ impl TukaApp {
                 } else {
                     f.parsed_pair = None;
                     f.pair_error =
-                        Some("当前为端到端加密中继实例，请粘贴公网中继（v=2）配对链接".into());
+                        Some("当前为端到端加密中继实例，请粘贴公网中继（v=3）配对链接".into());
                 }
             }
             Err(_) => {
@@ -1240,14 +1240,14 @@ impl TukaApp {
             }
             return;
         }
-        let is_v2_pairing = token.starts_with("t2.");
+        let is_v3_pairing = token.starts_with("t3.");
         let profile = p.clone();
         let job = self.rt.spawn(async move { profile.connect(token).await });
         let task_id = job.id();
         self.instances.task = Some(job.abort_handle());
         self.instances.notice = Some((
             NoticeTone::Info,
-            if is_v2_pairing {
+            if is_v3_pairing {
                 "正在与目标设备完成端到端加密配对…".into()
             } else {
                 "正在验证连接与目标实例能力…".into()
@@ -1318,7 +1318,7 @@ impl TukaApp {
                                         } else {
                                             this.instances.notice = Some((
                                                 NoticeTone::Warning,
-                                                if is_v2_pairing {
+                                                if is_v3_pairing {
                                                     "无法写入系统凭据库，本次连接关闭后需重新配对"
                                                         .into()
                                                 } else {
@@ -1340,7 +1340,7 @@ impl TukaApp {
                     Ok(Err(e)) => {
                         this.instances.notice = Some((
                             NoticeTone::Danger,
-                            rewrite_form_error(e.to_string(), is_relay_target, is_v2_pairing),
+                            rewrite_form_error(e.to_string(), is_relay_target, is_v3_pairing),
                         ));
                     }
                     Err(_) => {

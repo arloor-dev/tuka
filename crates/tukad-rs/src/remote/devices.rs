@@ -28,7 +28,7 @@ fn hex64(s: &str) -> bool {
 impl Devices {
     fn load(&mut self, dir: &Path) -> Result<&mut BTreeMap<String, Device>> {
         if self.grants.is_none() {
-            let path = dir.join("relay-devices.json");
+            let path = dir.join("relay-devices-v3.json");
             self.grants = Some(match path.symlink_metadata() {
                 Ok(m) if m.is_file() && m.len() <= 4 << 20 => {
                     let bytes = std::fs::read(path).map_err(|_| Error::Storage)?;
@@ -48,7 +48,7 @@ impl Devices {
         tmp.write_all(&data)
             .and_then(|_| tmp.as_file().sync_all())
             .map_err(|_| Error::Storage)?;
-        tmp.persist(dir.join("relay-devices.json"))
+        tmp.persist(dir.join("relay-devices-v3.json"))
             .map_err(|_| Error::Storage)?;
         Ok(())
     }
@@ -76,7 +76,7 @@ impl Remote {
         Ok(pair)
     }
     pub fn device(&self, dir: &Path, pin: &str, credential: &str, client: &str) -> Result<Lease> {
-        let body = credential.strip_prefix("t2.").ok_or(Error::Denied)?;
+        let body = credential.strip_prefix("t3.").ok_or(Error::Denied)?;
         let [claimed, pair, nonce]: [&str; 3] = body
             .split('.')
             .collect::<Vec<_>>()
@@ -163,14 +163,17 @@ mod tests {
         let root = json!({"token":"t".repeat(40)});
         r.update_auth(&root);
         let pin = "b".repeat(64);
-        let credential = |code: String| format!("t2.{pin}.{code}.{}", "c".repeat(64));
+        let credential = |code: String| format!("t3.{pin}.{code}.{}", "c".repeat(64));
         let issue = |ttl| credential(r.pair(&pin, ttl).unwrap());
         let auth = |s: &str| r.device(dir, &pin, s, "unknown");
+        std::fs::write(dir.join("relay-devices.json"), b"not a V3 grant store").unwrap();
         assert!(auth(&issue(Duration::ZERO)).is_err());
         let ttl = Duration::from_secs(10);
         let old = issue(ttl);
         let a = issue(ttl);
         assert!(auth(&old).is_err());
+        // An old token cannot consume a pending V3 grant.
+        assert!(auth(&a.replacen("t3.", "t2.", 1)).is_err());
         let first = auth(&a).unwrap();
         let id = r
             .list(dir, None)

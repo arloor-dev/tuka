@@ -355,6 +355,6 @@ pub(crate) fn qr(base: &str, key: &str, relay: bool) -> String {
     }
     q.append_pair(if relay { "pair" } else { "token" }, key)
         .append_pair("url", base)
-        .append_pair("v", if relay { "2" } else { "1" });
+        .append_pair("v", if relay { "3" } else { "1" });
     format!("tuka://connect?{}", q.finish())
 }

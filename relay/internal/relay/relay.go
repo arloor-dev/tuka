@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const tunnelConnectPath = "/tunnel/v2/connect"
+const tunnelConnectPath = "/tunnel/v3/connect"
 const relayHealthPath = "/_relay/healthz"
 
 // Relay bridges encrypted streams to authenticated device sessions.

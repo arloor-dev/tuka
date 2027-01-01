@@ -22,7 +22,7 @@
 | `POST /media`、`GET /media/{id}`、`POST /media-ticket`、`GET /image_proxy` | ①② 上传、引用、票据及图片代理。③D E83 原库图片导入、双向续聊及模型拒收 | E98 ③A Relay 上传及预览。E101 ①② v2 长边缓存、旧尺寸、图片与文档重开。E102 ② 路径鉴权。缺真实 PDF 与旧 EXIF 样本 |
 | `POST /api/browser/tasks`、`POST /api/computer/tasks`（绝对）、`GET /control-runs` | ①② 可选进程控制器、截图转交。③D mac-ctl doctor、Edge 扩展对话和直接任务、运行列表、临时截图及重开后回读 | E102 ③D 断线重连与非读取重试。E103–104 ①②③D 执行日志、接管取消、无扩展附着及临时档案截图。缺系统写操作与授权、Windows |
 | `GET POST /terminals`、`GET /terminals/{id}/stream`、`POST …/{input,resize}`、`DELETE /terminals/{id}` | ①②③D 远端 PTY V2、重连、输入、尺寸、退出及回放 | 与 Go 一致，V1 仅支持列表。待验证 Windows 实机与③A |
-| `GET /remote/status`、`GET /remote/devices`、`DELETE /remote/devices/{id}`、`POST /remote/token/{reveal,rotate}` | ①③D LAN、令牌轮换、Relay V2 身份与隧道、一次性配对、重连、撤销、HTTP/2 | E98 ③A CLI 链接导入、内层 TLS、读写。缺全部管理边界和公网断流 |
+| `GET /remote/status`、`GET /remote/devices`、`DELETE /remote/devices/{id}`、`POST /remote/token/{reveal,rotate}` | ①③D LAN、令牌轮换、Relay V3 身份与隧道、一次性配对、重连、撤销、HTTP/2 | E98 ③A CLI 链接导入、内层 TLS、读写。缺全部管理边界和公网断流 |
 | `GET /feishu/status`、`GET POST DELETE /feishu/bind` | ① 飞书长连接、账号授权、卡片、内容引用和去重。③D 模拟平台绑定、问答、群话题隔离、记忆、定时推送、解绑 | 外部平台及图片、多端卡片、旧库重启 |
 | `GET /weixin/status`、`POST /weixin/login/start`、`GET /weixin/login/status`、`POST /weixin/login/verify`、`POST /weixin/reconnect`、`DELETE /weixin/account` | ①② iLink、账号、投递记录和定时推送。③D 隔离扫码验证码、长轮询、错发者与重复 ID、问答、冷却、重启、续聊、解绑 | 外部微信服务、媒体往返和断线交接 |
 | `GET POST /schedules`、`GET PUT DELETE /schedules/{id}`、`POST …/run` | ①② 日、工作日、每周、时区、自动认领、来源权限、迟到结果、队列跳过。③D 创建、手动触发、开会话、飞书与微信模拟投递、删除 | E98 ③A Relay 日任务增改查删。待原库交接 |

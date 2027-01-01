@@ -54,10 +54,10 @@ class AgentSettingsSerializationTest {
         assertFalse(caps.permissions.restartEngine)
         val pin = "b".repeat(64)
         val parsed = requireNotNull(parseTukaConnectUri(
-            "tuka://connect?name=server&pair=${"a".repeat(64)}&url=https%3A%2F%2Frelay.example%2Fi%2F$pin&v=2"
+            "tuka://connect?name=server&pair=${"a".repeat(64)}&url=https%3A%2F%2Frelay.example%2Fi%2F$pin&v=3"
         ))
         val target = TukaTarget(name = "server", baseUrl = parsed.baseUrl, token = parsed.token)
-        assertTrue(target.isRelayV2)
+        assertTrue(target.isRelayTarget)
         assertTrue(target.authorization(manager = true) == "Bearer ${parsed.token}")
     }
 

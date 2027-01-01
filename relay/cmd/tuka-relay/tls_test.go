@@ -106,6 +106,10 @@ func TestRelayTLSRotation(t *testing.T) {
 		TLSClientConfig: &tls.Config{ServerName: name, RootCAs: roots}, DisableKeepAlives: true,
 	}}
 	addr := ln.Addr().String()
+	if c, err := tls.Dial("tcp", addr, &tls.Config{ServerName: name, RootCAs: roots, MaxVersion: tls.VersionTLS12}); err == nil {
+		c.Close()
+		t.Fatal("legacy TLS accepted")
+	}
 	resp, err := client.Get("http://" + addr + "/_relay/healthz")
 	if err == nil {
 		resp.Body.Close()
@@ -130,7 +134,7 @@ func TestRelayTLSRotation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "wss://"+addr+"/tunnel/v2/connect", &websocket.DialOptions{
+	ws, _, err := websocket.Dial(ctx, "wss://"+addr+"/tunnel/v3/connect", &websocket.DialOptions{
 		HTTPClient: client,
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + secret}},
 	})

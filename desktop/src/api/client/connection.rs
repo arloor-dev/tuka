@@ -242,7 +242,10 @@ impl ApiClient {
         let (http, url) = if let Some(relay) = &remote.relay {
             (relay.http.clone(), format!("{}{path}", relay.origin))
         } else {
-            anyhow::ensure!(!ep.token.starts_with("t2."), "加密中继连接已关闭");
+            anyhow::ensure!(
+                !crate::relay_transport::is_credential(&ep.token),
+                "加密中继连接已关闭"
+            );
             (remote.pool.get(&url, builder).await?, url)
         };
         anyhow::ensure!(

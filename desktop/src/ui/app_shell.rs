@@ -9063,15 +9063,15 @@ impl TukaApp {
         self.confirm_remote_settings(payload, window, cx);
     }
 
-    fn handle_relay_v2_action(
+    fn handle_relay_v3_action(
         &mut self,
-        action: RelayV2Action,
+        action: RelayV3Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
-            RelayV2Action::RefreshDevices => self.refresh_settings_and_feishu(Intent::Read, window, cx),
-            RelayV2Action::RequestRevokeDevice { id, label } => {
+            RelayV3Action::RefreshDevices => self.refresh_settings_and_feishu(Intent::Read, window, cx),
+            RelayV3Action::RequestRevokeDevice { id, label } => {
                 if window.has_active_dialog(cx) {
                     return;
                 }
@@ -9096,7 +9096,7 @@ impl TukaApp {
                         })
                 });
             }
-            RelayV2Action::ToggleClearAccessToken(clear) => {
+            RelayV3Action::ToggleClearAccessToken(clear) => {
                 self.remote_clear_access_token = clear;
                 self.settings_inputs.remote_relay_access_token.update(cx, |s, cx| {
                     s.set_value("", window, cx);
@@ -19523,7 +19523,7 @@ impl TukaApp {
                 |this, show, window, cx| this.toggle_remote_lan_pairing(show, window, cx),
                 |this, show, window, cx| this.toggle_remote_token_reveal(show, window, cx),
                 |this, _, cx| this.confirm_rotate_remote_token(cx),
-                |this, action, window, cx| this.handle_relay_v2_action(action, window, cx),
+                |this, action, window, cx| this.handle_relay_v3_action(action, window, cx),
                 |this, text, label, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     this.set_banner(label, false, cx);

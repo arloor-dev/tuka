@@ -15,6 +15,8 @@ private const val LEGACY_DEFAULT_CLOUD_TARGET_ID = "default-cloud-tuka"
 const val MIN_TUKA_TOKEN_LENGTH = 32
 const val UNCONFIGURED_TUKA_TARGET_NAME = "尚未配置 Tuka 目标"
 
+internal fun String.isRelayCredential() = startsWith("t2.") || startsWith("t3.")
+
 @Serializable
 data class TukaTarget(
     val id: String = UUID.randomUUID().toString(),
@@ -22,8 +24,8 @@ data class TukaTarget(
     val baseUrl: String,
     val token: String,
 ) {
-    val isRelayV2: Boolean
-        get() = token.startsWith("t2.") || parseRelayEndpointInfo(baseUrl) != null
+    val isRelayTarget: Boolean
+        get() = token.trim().isRelayCredential() || parseRelayEndpointInfo(baseUrl) != null
 
     val isConfigured: Boolean
         get() = normalizeTukaBaseUrl(baseUrl).isNotEmpty() &&
@@ -69,7 +71,7 @@ fun shortRelayFingerprint(fingerprint: String): String =
 fun displayTukaTargetEndpoint(target: TukaTarget): String =
     when {
         target.baseUrl.isBlank() -> "尚未配置地址"
-        target.isRelayV2 -> {
+        target.isRelayTarget -> {
             parseRelayEndpointInfo(target.baseUrl)?.let { info ->
                 "${info.host} · 指纹 ${shortRelayFingerprint(info.fingerprint)}"
             } ?: target.baseUrl
@@ -81,7 +83,7 @@ fun displayTukaTargetEndpoint(target: TukaTarget): String =
 fun displayTukaTargetConnectionSummary(target: TukaTarget): String =
     when {
         !target.isConfigured -> "尚未配置"
-        target.isRelayV2 -> "端到端加密 · 公网中继"
+        target.isRelayTarget -> "端到端加密 · 公网中继"
         else -> "自定义直连"
     }
 
@@ -131,7 +133,7 @@ fun hostLabelFromTukaUrl(baseUrl: String): String {
 }
 
 /**
- * 解析 `tuka://connect?v=1&url=...&token=...&name=...`（与 Tuka 桌面端远程接入二维码/复制链接对齐）。
+ * 只接受 V1 直连 Token 或 V3 中继的一次性配对码。
  */
 fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
     val trimmed = raw.trim()
@@ -151,19 +153,19 @@ fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
     val baseUrl = normalizeTukaBaseUrl(params["url"].orEmpty())
     val version = params["v"] ?: "1"
     val token = when (version) {
-        "1" -> params["token"].orEmpty().trim().takeUnless { "pair" in params || it.startsWith("t2.") } ?: return null
-        "2" -> {
+        "1" -> params["token"].orEmpty().trim().takeUnless { "pair" in params || it.isRelayCredential() } ?: return null
+        "3" -> {
             val pin = Regex("https://[^/]+/i/([a-f0-9]{64})").matchEntire(baseUrl)?.groupValues?.get(1) ?: return null
             val pair = params["pair"] ?: return null
             if ("token" in params || params["url"] != baseUrl || !pair.matches(Regex("[a-f0-9]{64}"))) return null
             val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-            "t2.$pin.$pair." + bytes.joinToString("") { "%02x".format(it) }
+            "t3.$pin.$pair." + bytes.joinToString("") { "%02x".format(it) }
         }
         else -> return null
     }
     val name = params["name"].orEmpty().trim()
     if (baseUrl.isEmpty() || token.length < MIN_TUKA_TOKEN_LENGTH) return null
-    val fallbackName = if (version == "2") {
+    val fallbackName = if (version == "3") {
         parseRelayEndpointInfo(baseUrl)?.host ?: hostLabelFromTukaUrl(baseUrl)
     } else {
         hostLabelFromTukaUrl(baseUrl)
@@ -248,7 +250,7 @@ class TukaTargetStore(
 
     fun importConnectUri(raw: String, makeActive: Boolean = true): TukaTarget? {
         val parsed = parseTukaConnectUri(raw) ?: return null
-        if (parsed.token.startsWith("t2.")) {
+        if (parsed.token.startsWith("t3.")) {
             val existing = _state.value.targets.firstOrNull {
                 it.baseUrl == parsed.baseUrl && it.token.substringBeforeLast('.') == parsed.token.substringBeforeLast('.')
             }

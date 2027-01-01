@@ -89,7 +89,7 @@ flowchart LR
     BFF -->|"版本与 APK"| GH["GitHub Releases"]
 ```
 
-- **AI**：[Agent 客户端](../android/docs/android-agent-client.md)使用目标凭据直连或经 [Relay V2](../relay/README.md) 连接 `tukad`，包括会话恢复、飞书绑定和定时任务管理。BFF 登录凭据不能代替实例凭据。
+- **AI**：[Agent 客户端](../android/docs/android-agent-client.md)使用目标凭据直连或经 [Relay V3](../relay/README.md) 连接 `tukad`，包括会话恢复、飞书绑定和定时任务管理。BFF 登录凭据不能代替实例凭据。
 - **移动业务**：[MobileApiService](../android/app/src/main/java/com/arloor/tuka/core/network/MobileApiService.kt) 对应 [Axum 路由](src/api/mobile/mod.rs)。图中是生产存储；未配置 MySQL 时可用内存仓库调试。
 - **实时行情**：[RealtimeQuoteClient](../android/app/src/main/java/com/arloor/tuka/core/realtime/RealtimeQuoteClient.kt) 直接访问行情源，没有 `/api/mobile/realtime`。自选股列表同步与价格刷新是两次独立请求。
 

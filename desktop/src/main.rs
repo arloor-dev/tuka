@@ -1336,6 +1336,8 @@ fn spawn_sidecar_watchdog(
 }
 
 fn main() {
+    // Relay uses an explicit AWS-LC provider. Preserve ring for other TLS consumers.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--terminal-licenses")) {
         print!("{}", include_str!("terminal/LICENSES.txt"));
         return;

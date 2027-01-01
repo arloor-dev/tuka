@@ -81,6 +81,7 @@ import com.arloor.tuka.core.agent.TukaTarget
 import com.arloor.tuka.core.agent.TukaTargetHealth
 import com.arloor.tuka.core.agent.normalizeTukaBaseUrl
 import com.arloor.tuka.core.agent.parseRelayEndpointInfo
+import com.arloor.tuka.core.agent.isRelayCredential
 import com.arloor.tuka.core.agent.parseTukaConnectUri
 import com.arloor.tuka.core.agent.tukaTargetHealthKey
 import com.arloor.tuka.ui.BannerTone
@@ -334,7 +335,7 @@ fun TukaTargetManagerSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                if (target.isRelayV2) {
+                                if (target.isRelayTarget) {
                                     TargetBadgePill(
                                         text = "端到端加密",
                                         color = Primary,
@@ -437,7 +438,7 @@ fun TukaTargetManagerSheet(
             title = { Text("移除连接目标？") },
             text = {
                 Text(
-                    if (target.isRelayV2) {
+                    if (target.isRelayTarget) {
                         "将移除「${target.name}」，并清除本地保存的设备凭据。如需彻底吊销，请在目标端「已配对设备」中撤销。"
                     } else {
                         "将移除「${target.name}」，本地保存的凭据也会清除。"
@@ -502,7 +503,7 @@ private enum class EditorMode {
     MANUAL,
 }
 
-private data class ParsedV2Pair(
+private data class ParsedRelayPair(
     val raw: String,
     val baseUrl: String,
     val token: String,
@@ -528,7 +529,7 @@ private fun TukaTargetEditorDialog(
 ) {
     val scope = rememberCoroutineScope()
     val isEdit = initial != null
-    val initialIsRelay = initial?.isRelayV2 == true
+    val initialIsRelay = initial?.isRelayTarget == true
 
     var mode by remember(initial?.id) {
         mutableStateOf(
@@ -536,7 +537,7 @@ private fun TukaTargetEditorDialog(
         )
     }
     var connectUri by remember(initial?.id) { mutableStateOf("") }
-    var parsedPair by remember(initial?.id) { mutableStateOf<ParsedV2Pair?>(null) }
+    var parsedPair by remember(initial?.id) { mutableStateOf<ParsedRelayPair?>(null) }
     var pairError by remember(initial?.id) { mutableStateOf<String?>(null) }
     var autoFilledName by remember(initial?.id) { mutableStateOf<String?>(null) }
     var name by remember(initial?.id) { mutableStateOf(initial?.name.orEmpty()) }
@@ -548,7 +549,7 @@ private fun TukaTargetEditorDialog(
     var statusIsError by remember { mutableStateOf(false) }
 
     val existingRelayInfo = remember(initial?.id, initial?.baseUrl) {
-        if (initial != null && initial.isRelayV2) parseRelayEndpointInfo(initial.baseUrl) else null
+        if (initial != null && initial.isRelayTarget) parseRelayEndpointInfo(initial.baseUrl) else null
     }
 
     fun handlePairUriInput(rawValue: String) {
@@ -571,7 +572,7 @@ private fun TukaTargetEditorDialog(
             pairError = "配对链接格式无效，请完整粘贴 tuka://connect 链接"
             return
         }
-        if (parsed.version == "2") {
+        if (parsed.version == "3") {
             val info = parseRelayEndpointInfo(parsed.baseUrl)
             if (info == null) {
                 parsedPair = null
@@ -587,7 +588,7 @@ private fun TukaTargetEditorDialog(
                 name = parsed.name
                 autoFilledName = parsed.name
             }
-            parsedPair = ParsedV2Pair(
+            parsedPair = ParsedRelayPair(
                 raw = trimmed,
                 baseUrl = parsed.baseUrl,
                 token = parsed.token,
@@ -611,7 +612,7 @@ private fun TukaTargetEditorDialog(
             statusIsError = false
         } else {
             parsedPair = null
-            pairError = "当前为端到端加密中继目标，请粘贴公网中继（v=2）配对链接"
+            pairError = "当前为端到端加密中继目标，请粘贴公网中继（v=3）配对链接"
         }
     }
 
@@ -660,7 +661,7 @@ private fun TukaTargetEditorDialog(
                                             statusMessage = null
                                             statusIsError = false
                                             if (tabMode == EditorMode.MANUAL) {
-                                                if (token.startsWith("t2.")) token = ""
+                                                if (token.trim().isRelayCredential()) token = ""
                                                 if (parseRelayEndpointInfo(baseUrl) != null) baseUrl = "https://"
                                             }
                                         }
@@ -782,7 +783,7 @@ private fun TukaTargetEditorDialog(
                                 value = connectUri,
                                 onValueChange = ::handlePairUriInput,
                                 label = { Text("新配对链接") },
-                                placeholder = { Text("tuka://connect?v=2&url=...&pair=...") },
+                                placeholder = { Text("tuka://connect?v=3&url=...&pair=...") },
                                 leadingIcon = {
                                     Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                                 },
@@ -822,7 +823,7 @@ private fun TukaTargetEditorDialog(
                             value = connectUri,
                             onValueChange = ::handlePairUriInput,
                             label = { Text("粘贴 tuka://connect 配对链接") },
-                            placeholder = { Text("tuka://connect?v=2&url=...&pair=...") },
+                            placeholder = { Text("tuka://connect?v=3&url=...&pair=...") },
                             leadingIcon = {
                                 Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                             },

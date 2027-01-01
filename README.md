@@ -84,11 +84,11 @@
 
 每个 `tukad` 是一个独立工作台。你可以同时打开本机和多个远程窗口，项目、会话、模型、Git 和工具都在窗口所指的机器上运行。不会挂载目录、同步仓库或自动安装远端服务。
 
-**升级前请检查已配对设备和实例 Token。** 直接持有实例 Token 的人和所有通过公网中继 V2 配对的设备（包括已配对的桌面端、Android 和旧版 Web）都可以管理目标实例，例如更改模型供应商、渠道、监听或申请重启受管引擎。
+**从 V2 升级将自动更换中继身份，需更新白名单并重新配对。** 直接持有实例 Token 的人和所有通过公网中继 V3 配对的设备都可以管理目标实例，例如更改模型供应商、渠道、监听或申请重启受管引擎。
 
 只给可信设备扫码。在目标机器「设置 → 远程访问」撤销不再信任的设备；如果实例 Token 曾外借，请重置并重新配对。中继设备不能查看或重置共享 Token、生成新配对码、查看或撤销其他设备。
 
-1. 直连时，在目标桌面「设置 → 远程访问」开启监听，或准备已运行的独立 `tukad`。公网中继需自行部署 [`relay/`](relay/README.md)，再使用目标桌面或[无头服务](docs/deployment.md#headless-relay)生成的 V2 一次性配对链接，无需开启局域网监听。
+1. 直连时，在目标桌面「设置 → 远程访问」开启监听，或准备已运行的独立 `tukad`。公网中继需自行部署 [`relay/`](relay/README.md)，再使用目标桌面或[无头服务](docs/deployment.md#headless-relay)生成的 V3 一次性配对链接，无需开启局域网监听。
 2. 在当前桌面点击标题栏实例名或「设置 → 实例管理」，选择连接方式：
    - **HTTP(S) / Relay**：填写服务地址和 Token，或粘贴 `tuka://connect` 后点「预填」。保留反向代理前缀，例如 `https://host.example.org/workbench`。请先核实地址。非回环 HTTP 会明文传输 Token、设置和会话，建议使用 HTTPS 或 SSH。
    - **SSH**：目标监听可只绑定 `127.0.0.1:18789`。先用系统终端核对主机指纹，配置好免交互的密钥或 Agent。填 SSH Host 别名或 `user@host`，按需填 SSH 端口、远端服务端口和实例 Token。客户端只建立转发，不在目标上执行安装或启动命令。
@@ -97,9 +97,9 @@
 
 桌面托管引擎和显式声明外部托管的无头服务支持远程重启，运行中或等待答复时不会强制退出。其他服务请用目标机器的服务管理器重启。旧版目标可能只支持对话和手填路径。连接中断、Token 失效、重启结果未确认时，见[连接与恢复](docs/local-development.md#远程实例联调与恢复)。
 
-### 从命令行生成公网中继 V2 配对链接
+### 从命令行生成公网中继 V3 配对链接
 
-在目标机器上以启动 Tuka 的用户执行 `tukad pair`，也可以通过 SSH 登录后执行。桌面版先在「设置 → 远程访问」启用公网中继 V2。无头版用以下命令，数据目录须与正在运行的 `tukad --headless` 一致：
+在目标机器上以启动 Tuka 的用户执行 `tukad pair`，也可以通过 SSH 登录后执行。桌面版先在「设置 → 远程访问」启用公网中继 V3。无头版用以下命令，数据目录须与正在运行的 `tukad --headless` 一致：
 
 ```sh
 export TUKA_DATA_DIR=/srv/tuka/data
@@ -211,7 +211,7 @@ flowchart LR
 | 想了解什么 | 设计与实现 |
 | :--- | :--- |
 | `tukad` 怎样调用模型和执行工具？ | [Rust 执行时序与模块分工](docs/architecture.md#一轮对话如何执行) · [模型回放](docs/model-provider-replay.md) · [上下文压缩](docs/context-compaction.md) |
-| 客户端怎样连到目标机器？ | [本机托管、直连、SSH 与中继](docs/architecture.md#实例连接) · [Relay V2 配对与授权](relay/README.md) |
+| 客户端怎样连到目标机器？ | [本机托管、直连、SSH 与中继](docs/architecture.md#实例连接) · [Relay V3 配对与授权](relay/README.md) |
 | 两端同时发送，谁决定下一轮？ | [共享队列、侧聊与断线恢复](docs/session-run-controller.md) · [跨端回答与续跑](docs/hitl-question-recovery.md) |
 | 子代理在哪里运行？能否并行？ | [工具与子代理](docs/architecture.md#工具与子代理) · [后台任务](docs/async-tasks.md) · [外部 Agent 复用](#外部-agent-复用) |
 | 哪些数据在本机，哪些经过服务端？ | [实例存储与加密](docs/architecture.md#数据归属与加密) · [Android 请求分流](android-bff/README.md#android-请求分流) · [部署拓扑](docs/deployment.md) |

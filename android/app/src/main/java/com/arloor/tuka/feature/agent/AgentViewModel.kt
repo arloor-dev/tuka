@@ -3900,7 +3900,7 @@ class AgentViewModel(
                         onEvents = { mergeEvents(key, it) },
                         onInput = { eventId -> updateConversation(key) { it.confirmInput(eventId, active.itemId) } },
                         onPage = ::applyContinuation,
-                        log = { android.util.Log.i("TukaRunSync", "relay=${target.isRelayV2} $it") },
+                        log = { android.util.Log.i("TukaRunSync", "relay=${target.isRelayTarget} $it") },
                     )
                     reset = exit.reset
                     failureCode = exit.failureCode

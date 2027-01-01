@@ -101,7 +101,7 @@ Driver 不启动守护进程、不读取真实会话；搜索、提问、字段�
 - 给测试客户端和各个引擎设置**不同的** `TUKA_DATA_DIR`，监听只用独立的回环端口。测试可设 `TUKA_BROWSER_RELAY_ADDR=127.0.0.1:0` 避免占用日常实例的浏览器桥接端口。`TUKA_DAEMON_URL` / `TUKA_DAEMON_TOKEN` 仍是兼容的外部启动模式，非托管，不是添加多个远程窗口的入口。
 - 目标 Desktop 开启「远程访问」后，在客户端「实例管理」填地址或导入配对串。SSH 需要系统 `ssh`、已信任的主机和免交互认证，服务端须允许 TCP 转发；可先用 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes <别名> true` 检查支持该命令的测试主机。SSH 端口不是服务端口；默认服务端口是 `18789`。无需把远端监听暴露到公网。不要使用内部 Sidecar 的随机端口。
 - `GET /healthz` 只能判断服务可达。连接成功需通过带凭据的能力探测和模型读取，模型列表可为空。直连或 SSH 检查 `instanceManagementV1`、`permissions` 和代理的 Authorization 转发。实例 Token 外借后务必轮换。
-- 公网中继 V2 的所有已配对设备均可管理实例，无须重新配对。若桌面端仍只读，更新目标 `tukad` 和连接端桌面程序后重新连接，检查设备 Bearer 返回的 `permissions`。中继不使用 `Tuka-Instance`，不按客户端名称授权。请在目标本机生成新配对码、撤销不可信设备或重置共享 Token。
+- 公网中继 V3 的所有已配对设备均可管理实例，V2 设备须重新配对。若桌面端仍只读，更新目标 `tukad` 和连接端桌面程序后重新连接，检查设备 Bearer 返回的 `permissions`。中继不使用 `Tuka-Instance`，不按客户端名称授权。请在目标本机生成新配对码、撤销不可信设备或重置共享 Token。
 - **401 / 身份变更**：先打开本机窗口，关闭对应远端窗口后编辑连接、重填 Token。若地址已被另一台实例复用，请新增连接而非恢复旧会话。凭据库不可用时只用一次，不在 JSON 或日志中保存 Token。TLS 和主机密钥错误应先核对证书、域名或主机指纹，不要关闭校验。
 - **设置冲突或未生效**：409 时保留草稿，核对并刷新目标配置后再提交。环境变量优先项需在目标环境调整。OAuth 回传只允许 HTTPS、SSH 或回环；登录需在发起桌面的浏览器完成。更改监听、Relay 或轮换前保留目标本机访问途径，若断连或回执丢失，从目标本机恢复监听并重新配对。
 - **忙碌或重启结果不明**：完成运行和待答问题后再确认重启。60 秒内未验证新代次，先重连、检查目标服务日志、配置和监听状态，不要连续发重启请求。未声明外部托管的无头服务或旧版宿主用原服务管理器重启。消息提交中断也先核对会话，避免重复执行。
@@ -118,7 +118,7 @@ python3 scripts/build-tukad.py build --debug --output desktop/target/debug/tukad
 
 上述测试覆盖受管重启、无头权限与双目标同名会话。默认不连接真实 SSH 主机，系统凭据库、跨机转发及各平台原生窗口需另行验收。
 
-在仓库根目录运行 `python3 scripts/test-headless-relay.py` 验证真实 Relay V2（需要 Rust、Go、OpenSSL）。脚本用临时证书和隔离档案启动回环 Go Relay、Rust 测试 Host 与两台模拟设备，执行真实 `tukad` CLI；测试 CA 仅供测试二进制使用。原生桌面测试机备好离线依赖后加 `--desktop` 验证桌面客户端，macOS 在 `ssh macmini` 隔离目录用 `caffeinate -diu` 运行。
+在仓库根目录运行 `python3 scripts/test-headless-relay.py` 验证真实 Relay V3（需要 Rust、Go 1.27+、OpenSSL）。脚本用临时证书和隔离档案启动回环 Go Relay、Rust 测试 Host 与两台模拟设备，执行真实 `tukad` CLI；测试 CA 仅供测试进程使用。加 `--android` 通过 Android JVM 测试验证 OkHttp 与内层 BCJSSE，不需要设备。使用隔离模拟器时，安装 `assembleProdDebug` 和 `assembleProdDebugAndroidTest` 生成的两个 APK，传 `--emulator emulator-<端口>` 验证设备内 TLS、HTTP/2 及错误指纹拒绝，脚本自动建立并移除 `adb reverse`。原生桌面测试机备好离线依赖后加 `--desktop` 验证桌面客户端，macOS 在 `ssh macmini` 隔离目录用 `caffeinate -diu` 运行。
 
 ### 桌面端模型列表与思考等级
 

@@ -20,7 +20,7 @@ Android 先将附件上传到选中的 Tuka 目标。支持 `sessionRunsV1` 时�
 | 目标 | `baseUrl` | 请求如何到达 `tukad` |
 | --- | --- | --- |
 | HTTP(S) 直连 | 手动配置或 `tuka://connect` 导入的目标根地址 | 使用目标的实例凭据直连。 |
-| 公网中继 V2 | 配对得到的 `https://<中继域名>/i/<设备指纹>` | [RelayTransport](../app/src/main/java/com/arloor/tuka/core/agent/RelayTransport.kt) 在 WebSocket 内建立到目标的 TLS 1.3 连接，校验指纹后传输业务请求。 |
+| 公网中继 V3 | 配对得到的 `https://<中继域名>/i/<设备指纹>` | [RelayTransport](../app/src/main/java/com/arloor/tuka/core/agent/RelayTransport.kt) 使用独立 BCJSSE 在 WebSocket 内建立 TLS 1.3（ML-KEM-768、ML-DSA-65、AES-256-GCM），校验指纹后传输业务请求。V2 目标须重新配对。 |
 
 两种连接都不经过 [Android BFF](../../android-bff/README.md#android-请求分流)。发送消息使用 `${target.baseUrl}/api/chat/submissions` 或旧接口 `${target.baseUrl}/api/chat/run_sse`，中继传输层会移除外层路由前缀。
 

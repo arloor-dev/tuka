@@ -328,7 +328,7 @@ class AgentImageAuthInterceptor(
         } ?: return chain.proceed(request)
         val authenticated = request.newBuilder().header("Authorization", target.authorization(false))
             .expectInstance(repository?.getTargetHealth(target)).build()
-        return if (target.isRelayV2) imageClient.tukaCall(authenticated).execute() else chain.proceed(authenticated)
+        return if (target.isRelayTarget) imageClient.tukaCall(authenticated).execute() else chain.proceed(authenticated)
     }
 }
 

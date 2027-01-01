@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -40,22 +41,26 @@ func read(p string) []byte {
 func main() {
 	mode, file := os.Args[1], os.Args[2]
 	u, e := url.Parse(string(read(file)))
-	check(e == nil, "pair structure")
+	check(e == nil && u.Query().Get("v") == "3", "pair structure")
 	base, e := url.Parse(u.Query().Get("url"))
 	check(e == nil && base.Scheme == "https" && base.Hostname() == "127.0.0.1", "loopback relay required")
 	pin := path.Base(base.Path)
 	nonce := string(read(file + ".nonce"))
-	key := "t2." + pin + "." + u.Query().Get("pair") + "." + nonce
+	key := "t3." + pin + "." + u.Query().Get("pair") + "." + nonce
 	outerRoots := x509.NewCertPool()
 	check(outerRoots.AppendCertsFromPEM(read(os.Getenv("TUKA_TEST_RELAY_CA"))), "test CA")
 	outer := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: outerRoots}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	// Relay identities are self signed. Use the paired SPKI as the trust
 	// anchor, then perform normal name, validity and server-auth checks.
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h2"}, ServerName: "tuka.invalid", InsecureSkipVerify: true, VerifyConnection: func(s tls.ConnectionState) error {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}, NextProtos: []string{"h2"}, ServerName: "tuka.invalid", InsecureSkipVerify: true, VerifyConnection: func(s tls.ConnectionState) error {
 		if len(s.PeerCertificates) != 1 {
 			return errors.New("chain")
 		}
 		leaf := s.PeerCertificates[0]
+		pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
+		if !ok || pub.Parameters() != mldsa.MLDSA65() || s.CurveID != tls.MLKEM1024 || s.CipherSuite != tls.TLS_AES_256_GCM_SHA384 {
+			return errors.New("V3 TLS profile")
+		}
 		hash := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 		if hex.EncodeToString(hash[:]) != pin {
 			return errors.New("identity")
@@ -88,7 +93,7 @@ func main() {
 			req.Header.Set("If-Match", rev)
 		}
 		r, e := client.Do(req)
-		check(e == nil, "V2 transport: "+p)
+		check(e == nil, "V3 transport: "+p)
 		check(r.ProtoMajor == 2 && r.StatusCode == want, fmt.Sprintf("%s %s status %d, expected %d", method, p, r.StatusCode, want))
 		return r
 	}

@@ -6,7 +6,7 @@
 
 从仓库根目录运行 `python3 scripts/build-tukad.py build --debug`，或在本目录运行 `cargo build --locked -p tukad-rs`。包名为 `tukad-rs`，产物为 `tukad`。Desktop 启动同目录二进制，使用 stdin 传递 Bearer 和数据库密钥，关闭 stdin 退出。独立部署用 `tukad --headless --data-dir /path/to/isolated-profile --workspace-dir /path/to/work --addr 127.0.0.1:18789`。使用独立配置和凭据，避免接触在用档案。无头和桌面服务使用相同会话、模型和工具代码。详细步骤见[开发指南](../docs/local-development.md)与[打包和数据库](../docs/database-encryption.md)。
 
-产品无头服务可用 `tukad relay status` 查看指纹，按[无头接入指南](../docs/deployment.md#headless-relay)启用 Relay V2，再用 `tukad pair` 配对。命令需要同一服务用户、同一数据目录与本机回环网络，不使用 `TUKA_DAEMON_URL`。独立的 `--profile/--state-dir` 开发入口不提供此管理面。
+产品无头服务可用 `tukad relay status` 查看指纹，按[无头接入指南](../docs/deployment.md#headless-relay)启用 Relay V3，再用 `tukad pair` 配对。命令需要同一服务用户、同一数据目录与本机回环网络，不使用 `TUKA_DAEMON_URL`。独立的 `--profile/--state-dir` 开发入口不提供此管理面。
 
 ## 编码命令行
 

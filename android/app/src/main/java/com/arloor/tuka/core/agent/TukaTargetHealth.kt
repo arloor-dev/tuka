@@ -173,7 +173,7 @@ class TukaTargetHealthRegistry {
 }
 
 internal fun TukaTarget.authorization(manager: Boolean): String {
-    val scheme = if (manager && !isRelayV2) "Tuka-Instance" else "Bearer"
+    val scheme = if (manager && !isRelayTarget) "Tuka-Instance" else "Bearer"
     val token = resolveBearerToken() ?: throw ApiException("尚未配置有效的 Tuka 连接凭据")
     return "$scheme $token"
 }
